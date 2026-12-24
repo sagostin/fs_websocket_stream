@@ -43,7 +43,7 @@ type ControlReply struct {
 //	  "cid":"15551234567","vars":{"k":"v"},"metadata":"{...}"}}
 //	  (originate replies also carry the new call's uuid in the reply's uuid field)
 //	{"id":"2","cmd":"hangup","args":{"uuid":"..."}}
-//	{"id":"3","cmd":"transfer","args":{"uuid":"...","dest":"1002"}}
+//	{"id":"3","cmd":"transfer","args":{"uuid":"...","dest":"7102"}}
 //	{"id":"4","cmd":"hold","args":{"uuid":"..."}}   / "unhold"
 //	{"id":"5","cmd":"dtmf","args":{"uuid":"...","digits":"1234"}}
 //	{"id":"6","cmd":"clear_playback","args":{"uuid":"..."}}

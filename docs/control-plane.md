@@ -125,7 +125,7 @@ ESL command: `uuid_kill <uuid>`. The call ends and you receive
 ### `transfer`
 
 ```jsonc
-{"id":"3","cmd":"transfer","args":{"uuid":"<fs-call-uuid>","dest":"1002"}}
+{"id":"3","cmd":"transfer","args":{"uuid":"<fs-call-uuid>","dest":"7102"}}
 ```
 
 ESL command: `uuid_transfer <uuid> <dest>`. **Caveat:** transferring an

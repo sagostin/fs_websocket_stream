@@ -189,8 +189,8 @@ transfers the call via `/control`. Flags: `-addr`, `-path`,
 `-mode mock|ai`, `-control-url`, `-routes`. Env: `OPENAI_API_KEY` (+
 optional `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_ASR_MODEL`,
 `OPENAI_ASR_PROMPT`, `OPENAI_TTS_MODEL`, `OPENAI_TTS_VOICE`). The example
-dialplan ships the default transfer targets (`support`→1002,
-`billing`→1003) as ring-forever extensions.
+dialplan ships the default transfer targets (`support`→7102,
+`billing`→7103) as ring-forever extensions.
 
 ```sh
 go run ./examples/openaibot -mode ai   # fully OpenAI-compatible agent
@@ -234,7 +234,7 @@ out. One JSON message per frame.
 {"id":"1","cmd":"originate","args":{"dest":"loopback/9999","app":"park"}}
 
 {"id":"2","cmd":"hangup","args":{"uuid":"<call-uuid>"}}
-{"id":"3","cmd":"transfer","args":{"uuid":"<call-uuid>","dest":"1002"}}
+{"id":"3","cmd":"transfer","args":{"uuid":"<call-uuid>","dest":"7102"}}
 {"id":"4","cmd":"hold","args":{"uuid":"<call-uuid>"}}
 {"id":"5","cmd":"unhold","args":{"uuid":"<call-uuid>"}}
 {"id":"6","cmd":"dtmf","args":{"uuid":"<call-uuid>","digits":"1234"}}

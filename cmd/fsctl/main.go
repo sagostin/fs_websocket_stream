@@ -2,7 +2,7 @@
 //
 //	fsctl originate loopback/9999 park
 //	fsctl hangup <uuid>
-//	fsctl transfer <uuid> 1002
+//	fsctl transfer <uuid> 7102
 //	fsctl hold <uuid> | unhold <uuid>
 //	fsctl dtmf <uuid> 1234
 //	fsctl clear <uuid>

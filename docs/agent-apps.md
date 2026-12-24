@@ -191,9 +191,13 @@ through `/control` (`transfer` command). This works with any
 OpenAI-compatible chat endpoint, including models without native
 tool-calling support. The example dialplan
 ([`examples/freeswitch/dialplan-9999.xml`](../examples/freeswitch/dialplan-9999.xml))
-ships the default transfer targets — `support` → 1002, `billing` → 1003 —
+ships the default transfer targets — `support` → 7102, `billing` → 7103 —
 as ring-forever extensions standing in for a queue; in production,
 `destination` names should map to real queues or agent bridges.
+
+The stream follows a transferred call to its new extension. Close the
+agent's WebSocket once the transfer succeeds, as the example does, or the
+agent keeps listening and talking on the transferred call.
 
 Key file paths:
 
