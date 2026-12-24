@@ -9,23 +9,29 @@
 <include>
 <extension name="ws_bridge_9999_agent_call">
   <!-- Originated agent calls: the /control originate command sets the
-       ws_bridge_metadata channel variable; pass it verbatim as the stream
-       metadata so the agent app receives its call context. -->
-  <condition field="ws_bridge_metadata" expression="^(.+)$" break="on-true">
-    <action application="set" data="api_on_answer=uuid_ws_bridge ${uuid} start ws://host.docker.internal:8090/stream mono 16k $1"/>
+       ws_bridge_metadata channel variable, which the module sends as the
+       stream metadata when none is given, so the agent app receives its
+       call context. Checking the number matters: the variable stays set
+       after a transfer to another extension. -->
+  <condition field="destination_number" expression="^9999$"/>
+  <condition field="${ws_bridge_metadata}" expression="^.+$">
+    <!-- Start the stream right after answer rather than via api_on_answer:
+         an originated leg is already answered when it gets here, so
+         api_on_answer would never fire. -->
     <action application="answer"/>
-    <action application="endless_playback" data="/tmp/silence.wav"/>
+    <action application="set" data="ws_bridge_result=${uuid_ws_bridge(${uuid} start ws://host.docker.internal:8090/stream mono 16k)}"/>
+    <action application="playback" data="silence_stream://-1"/>
   </condition>
 </extension>
 <extension name="ws_bridge_9999">
   <condition field="destination_number" expression="^9999$">
-    <!-- Start the full-duplex stream on answer: mono 16kHz L16 to the bridge -->
-    <action application="set" data="api_on_answer=uuid_ws_bridge ${uuid} start ws://host.docker.internal:8090/stream mono 16k {&quot;cid&quot;:&quot;${caller_id_number}&quot;,&quot;did&quot;:&quot;${destination_number}&quot;}"/>
+    <!-- Start the full-duplex stream after answer: mono 16kHz L16 to the bridge -->
     <action application="answer"/>
+    <action application="set" data="ws_bridge_result=${uuid_ws_bridge(${uuid} start ws://host.docker.internal:8090/stream mono 16k {&quot;cid&quot;:&quot;${caller_id_number}&quot;,&quot;did&quot;:&quot;${destination_number}&quot;})}"/>
     <!-- Keep the write path active so the module can inject downlink audio
          (a parked channel has no outbound media to replace). The module's
          WRITE_REPLACE bug substitutes AI audio for the silence frames. -->
-    <action application="endless_playback" data="/tmp/silence.wav"/>
+    <action application="playback" data="silence_stream://-1"/>
   </condition>
 </extension>
 <!-- Department landings for examples/openaibot transfers (the default

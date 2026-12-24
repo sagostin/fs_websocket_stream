@@ -3,6 +3,7 @@ package bridge
 import (
 	"bufio"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +25,24 @@ type ESLEvent struct {
 // UUID returns the channel Unique-ID header, if present.
 func (e ESLEvent) UUID() string { return e.Headers["Unique-ID"] }
 
+// ErrESLDisconnected reports that the event socket dropped before a command's
+// outcome was known.
+var ErrESLDisconnected = errors.New("esl: connection lost")
+
 // ESLAPI is the subset of the ESL client used by the control server.
 type ESLAPI interface {
 	// API executes a FreeSWITCH API command (e.g. "uuid_kill <uuid>") and
-	// returns the reply text (e.g. "+OK ...").
+	// returns the reply text (e.g. "+OK ..."). Replies in which FreeSWITCH
+	// reports a failure ("-ERR ..." or "-USAGE ...") are returned as errors.
 	API(ctx context.Context, cmd string) (string, error)
 	// Events streams subscribed channel events for the life of the client.
 	Events() <-chan ESLEvent
+}
+
+// ESLBackgroundAPI is optionally implemented by an ESLAPI that can run a
+// command without blocking others. ControlServer uses it for originate.
+type ESLBackgroundAPI interface {
+	BgAPI(ctx context.Context, cmd string) (<-chan BgResult, error)
 }
 
 // eslMessage is one framed ESL protocol message.
@@ -46,12 +58,9 @@ type ESLClient struct {
 	password string
 	events   []string
 
-	conn   net.Conn
+	conn   *eslConn
 	connMu sync.RWMutex
 	ready  atomic.Bool // handshake + subscription complete
-
-	apiMu        sync.Mutex // serializes API request/reply
-	pendingReply chan eslMessage
 
 	eventsCh chan ESLEvent
 	done     chan struct{}
@@ -62,12 +71,11 @@ type ESLClient struct {
 // []string{"CHANNEL_CREATE", "CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE"}.
 func NewESLClient(addr, password string, eventNames []string) *ESLClient {
 	return &ESLClient{
-		addr:         addr,
-		password:     password,
-		events:       eventNames,
-		pendingReply: make(chan eslMessage, 1),
-		eventsCh:     make(chan ESLEvent, 256),
-		done:         make(chan struct{}),
+		addr:     addr,
+		password: password,
+		events:   eventNames,
+		eventsCh: make(chan ESLEvent, 256),
+		done:     make(chan struct{}),
 	}
 }
 
@@ -117,10 +125,11 @@ func (c *ESLClient) Close() {
 
 func (c *ESLClient) connectAndServe(ctx context.Context) error {
 	d := net.Dialer{Timeout: 5 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", c.addr)
+	netConn, err := d.DialContext(ctx, "tcp", c.addr)
 	if err != nil {
 		return fmt.Errorf("esl dial: %w", err)
 	}
+	conn := &eslConn{Conn: netConn, jobs: make(map[string]chan BgResult)}
 
 	c.connMu.Lock()
 	c.conn = conn
@@ -131,7 +140,7 @@ func (c *ESLClient) connectAndServe(ctx context.Context) error {
 			c.conn = nil
 		}
 		c.connMu.Unlock()
-		conn.Close()
+		conn.shutdown()
 	}()
 
 	r := bufio.NewReader(conn)
@@ -156,14 +165,12 @@ func (c *ESLClient) connectAndServe(ctx context.Context) error {
 		return fmt.Errorf("esl auth failed: %s", reply.headers["Reply-Text"])
 	}
 
-	// Subscribe to events in JSON form.
-	if len(c.events) > 0 {
-		if err := writeESLCommand(conn, "event json "+strings.Join(c.events, " ")); err != nil {
-			return err
-		}
-		if _, err := readESLMessage(r); err != nil { // subscribe ack
-			return fmt.Errorf("esl subscribe reply: %w", err)
-		}
+	// Subscribe to events in JSON form. BACKGROUND_JOB carries BgAPI results.
+	if err := writeESLCommand(conn, "event json "+strings.Join(append([]string{"BACKGROUND_JOB"}, c.events...), " ")); err != nil {
+		return err
+	}
+	if _, err := readESLMessage(r); err != nil { // subscribe ack
+		return fmt.Errorf("esl subscribe reply: %w", err)
 	}
 
 	c.ready.Store(true)
@@ -177,13 +184,14 @@ func (c *ESLClient) connectAndServe(ctx context.Context) error {
 		}
 		switch msg.headers["Content-Type"] {
 		case "command/reply", "api/response":
-			select {
-			case c.pendingReply <- msg:
-			default: // nobody waiting; drop
-			}
+			conn.deliverReply(msg)
 		case "text/event-json":
 			var headers map[string]string
 			if err := json.Unmarshal(msg.body, &headers); err != nil {
+				continue
+			}
+			if headers["Event-Name"] == "BACKGROUND_JOB" {
+				conn.deliverJob(headers["Job-UUID"], headers["_body"])
 				continue
 			}
 			ev := ESLEvent{Name: headers["Event-Name"], Headers: headers}
@@ -197,52 +205,198 @@ func (c *ESLClient) connectAndServe(ctx context.Context) error {
 	}
 }
 
-// API executes a FreeSWITCH API command and returns its reply text.
+// API executes a FreeSWITCH API command and returns its reply text. It is
+// safe for concurrent use. FreeSWITCH runs these commands one at a time per
+// connection, so use BgAPI for anything slow (e.g. originate).
 func (c *ESLClient) API(ctx context.Context, cmd string) (string, error) {
-	c.apiMu.Lock()
-	defer c.apiMu.Unlock()
-
-	c.connMu.RLock()
-	conn := c.conn
-	c.connMu.RUnlock()
-	if conn == nil || !c.ready.Load() {
-		return "", errors.New("esl: not connected")
-	}
-
-	// Drain any stale reply.
-	select {
-	case <-c.pendingReply:
-	default:
-	}
-
-	if err := writeESLCommand(conn, "api "+cmd); err != nil {
+	ec, err := c.current()
+	if err != nil {
 		return "", err
 	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-c.done:
-			return "", errors.New("esl: client closed")
-		case <-time.After(15 * time.Second):
-			return "", errors.New("esl: api reply timeout")
-		case msg := <-c.pendingReply:
-			ct := msg.headers["Content-Type"]
-			if ct == "api/response" {
-				return strings.TrimSpace(string(msg.body)), nil
-			}
-			// command/reply
-			replyText := msg.headers["Reply-Text"]
-			if strings.HasPrefix(replyText, "-ERR") {
-				return "", errors.New(strings.TrimSpace(replyText))
-			}
-			if len(msg.body) > 0 {
-				return strings.TrimSpace(string(msg.body)), nil
-			}
-			return replyText, nil
-		}
+	replyCh, err := ec.send("api "+cmd, cmd)
+	if err != nil {
+		return "", err
 	}
+	msg, err := c.awaitReply(ctx, replyCh)
+	if err != nil {
+		return "", err
+	}
+	if msg.headers["Content-Type"] == "api/response" {
+		return apiResult(string(msg.body))
+	}
+	// command/reply
+	if len(msg.body) > 0 {
+		return apiResult(string(msg.body))
+	}
+	return apiResult(msg.headers["Reply-Text"])
+}
+
+// BgResult is the outcome of a BgAPI command. Err is ErrESLDisconnected when
+// the connection dropped first, in which case the outcome is unknown.
+type BgResult struct {
+	Reply string
+	Err   error
+}
+
+// BgAPI starts a FreeSWITCH API command in the background ("bgapi") and
+// returns once FreeSWITCH has accepted it. The channel then delivers exactly
+// one result. Other commands are not held up meanwhile.
+func (c *ESLClient) BgAPI(ctx context.Context, cmd string) (<-chan BgResult, error) {
+	ec, err := c.current()
+	if err != nil {
+		return nil, err
+	}
+	// Choosing the job id ourselves lets us register for the result before
+	// sending, so a fast job cannot finish unobserved.
+	job := newUUID()
+	result := ec.addJob(job)
+	replyCh, err := ec.send("bgapi "+cmd+"\nJob-UUID: "+job, cmd)
+	if err != nil {
+		ec.dropJob(job)
+		return nil, err
+	}
+	msg, err := c.awaitReply(ctx, replyCh)
+	if err == nil {
+		_, err = apiResult(msg.headers["Reply-Text"])
+	}
+	if err != nil {
+		ec.dropJob(job)
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *ESLClient) current() (*eslConn, error) {
+	c.connMu.RLock()
+	defer c.connMu.RUnlock()
+	if c.conn == nil || !c.ready.Load() {
+		return nil, errors.New("esl: not connected")
+	}
+	return c.conn, nil
+}
+
+func (c *ESLClient) awaitReply(ctx context.Context, replyCh <-chan eslMessage) (eslMessage, error) {
+	timeout := time.NewTimer(15 * time.Second)
+	defer timeout.Stop()
+	select {
+	case msg, ok := <-replyCh:
+		if !ok {
+			return msg, ErrESLDisconnected
+		}
+		return msg, nil
+	case <-ctx.Done():
+		return eslMessage{}, ctx.Err()
+	case <-c.done:
+		return eslMessage{}, errors.New("esl: client closed")
+	case <-timeout.C:
+		return eslMessage{}, errors.New("esl: api reply timeout")
+	}
+}
+
+// apiResult trims a reply and turns FreeSWITCH-reported failures into errors.
+func apiResult(reply string) (string, error) {
+	reply = strings.TrimSpace(reply)
+	if strings.HasPrefix(reply, "-ERR") || strings.HasPrefix(reply, "-USAGE") {
+		return "", errors.New(reply)
+	}
+	return reply, nil
+}
+
+// eslConn is one authenticated connection and the callers waiting on it.
+type eslConn struct {
+	net.Conn
+
+	mu     sync.Mutex
+	closed bool
+	// replies are waiters in send order. The protocol carries no request id,
+	// but answers strictly in order, so a caller that gave up must keep its
+	// place or its late reply would be taken for the next command's.
+	replies []chan eslMessage
+	jobs    map[string]chan BgResult // by Job-UUID
+}
+
+// send writes a command and returns the channel its reply will arrive on; it
+// is closed without a value if the connection drops. userCmd is the
+// caller-supplied part: a line break in it would inject protocol lines.
+func (ec *eslConn) send(line, userCmd string) (<-chan eslMessage, error) {
+	if strings.ContainsAny(userCmd, "\r\n") {
+		return nil, errors.New("esl: command contains a line break")
+	}
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if ec.closed {
+		return nil, ErrESLDisconnected
+	}
+	if err := writeESLCommand(ec.Conn, line); err != nil {
+		ec.Conn.Close() // possibly half-written; force a clean reconnect
+		return nil, err
+	}
+	ch := make(chan eslMessage, 1)
+	ec.replies = append(ec.replies, ch)
+	return ch, nil
+}
+
+func (ec *eslConn) deliverReply(msg eslMessage) {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if len(ec.replies) == 0 {
+		return
+	}
+	ec.replies[0] <- msg // buffered; never blocks
+	ec.replies = ec.replies[1:]
+}
+
+func (ec *eslConn) addJob(id string) <-chan BgResult {
+	ch := make(chan BgResult, 1)
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if ec.closed {
+		ch <- BgResult{Err: ErrESLDisconnected}
+		return ch
+	}
+	ec.jobs[id] = ch
+	return ch
+}
+
+func (ec *eslConn) dropJob(id string) {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	delete(ec.jobs, id)
+}
+
+func (ec *eslConn) deliverJob(id, body string) {
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if ch, ok := ec.jobs[id]; ok {
+		reply, err := apiResult(body)
+		ch <- BgResult{Reply: reply, Err: err}
+		delete(ec.jobs, id)
+	}
+}
+
+// shutdown closes the connection and releases everyone waiting on it.
+func (ec *eslConn) shutdown() {
+	ec.Conn.Close()
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	ec.closed = true
+	for _, ch := range ec.replies {
+		close(ch)
+	}
+	ec.replies = nil
+	for id, ch := range ec.jobs {
+		ch <- BgResult{Err: ErrESLDisconnected}
+		delete(ec.jobs, id)
+	}
+}
+
+// newUUID returns a random (version 4) UUID.
+func newUUID() string {
+	var b [16]byte
+	_, _ = cryptorand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 // Events streams subscribed channel events.

@@ -75,7 +75,7 @@ One WebSocket connection per call.
 **Bridge → module**
 
 - Binary frames: raw L16 PCM at the same rate — played to the caller. The
-  module buffers (10 s cap, drop-oldest) and resamples to the channel rate.
+  module buffers (2 min cap by default, drop-oldest) and resamples to the channel rate.
 - Text frames: JSON control. `{"type":"clear"}` flushes the playback buffer
   immediately (barge-in). Any other JSON is surfaced as a
   `mod_ws_bridge::json` FreeSWITCH event.
@@ -218,7 +218,8 @@ out. One JSON message per frame.
 // Place a call. dest is any FS dial string; the called leg lands on
 // extension ext (default 9999, i.e. the AI bridge) in context default.
 // The reply carries the new call's uuid; vars/metadata are set as channel
-// variables (metadata reaches the agent via the dialplan's metadata arg).
+// variables (the module sends metadata to the agent). It doesn't wait for
+// an answer: watch for call.answer or call.failed.
 {"id":"1","cmd":"originate","args":{"dest":"sofia/gateway/trunk/18005551212","ext":"9999","cid":"15551234567",
   "vars":{"account":"acme"},"metadata":"{\"customer_id\":\"42\"}"}}
 // ...or run an app instead of hunting the dialplan:
@@ -235,6 +236,7 @@ out. One JSON message per frame.
 **Events** pushed to every connected control client:
 
 ```jsonc
+{"event":"call.failed","uuid":"...","data":{"cause":"USER_BUSY"}}        // originate never connected
 {"event":"call.create"|"call.answer"|"call.hangup"|"call.destroy"|"call.bridge"|"call.unbridge",
  "uuid":"...", "data":{"caller":"...","destination":"...","direction":"...","hangup_cause":"..."}}
 {"event":"audio.start"|"audio.end","uuid":"...","data":{"session":"...","rate":16000,"mix":"mono"}}
@@ -280,9 +282,17 @@ uuid_ws_bridge <uuid> pause | resume          # pause/resume uplink
 uuid_ws_bridge <uuid> send_text <text>        # send a text frame to the bridge
 ```
 
+Without `[metadata]`, `start` sends the `ws_bridge_metadata` channel variable
+if set (JSON, optionally percent-encoded).
+
 Channel variables (same semantics as mod_audio_stream):
 `STREAM_BUFFER_SIZE`, `STREAM_HEART_BEAT`, `STREAM_SUPPRESS_LOG`,
-`STREAM_MESSAGE_DEFLATE`, `STREAM_EXTRA_HEADERS`, `STREAM_TLS_*`.
+`STREAM_MESSAGE_DEFLATE` (`true` *disables* compression),
+`STREAM_EXTRA_HEADERS` (a JSON object), `STREAM_TLS_*`.
+
+Added by this module: `STREAM_PLAYBACK_BUFFER_MS` — cap on buffered downlink
+audio, 1000–600000, default 120000. Set it above your longest single reply;
+past the cap the oldest audio is dropped and a warning is logged.
 
 Events: `mod_ws_bridge::connect` / `::disconnect` / `::error` / `::json`.
 
@@ -332,7 +342,7 @@ bridge instance.
 If you need encryption directly between FreeSWITCH and the bridge (no LB),
 rebuild the module with TLS (`cmake -DUSE_TLS=ON ...`) and use a `wss://`
 URL; tune with the `STREAM_TLS_*` channel variables. Set
-`STREAM_HEART_BEAT` (e.g. 30s) to keep idle-but-open calls alive through
+`STREAM_HEART_BEAT` in seconds (e.g. `30`) to keep idle-but-open calls alive through
 proxies.
 
 ## Scaling topologies
@@ -384,7 +394,7 @@ built yet.
 
 - **Keep the write path alive.** A parked FreeSWITCH channel produces no
   outbound media, so the module's injection would never run. The example
-  dialplan plays endless silence (`endless_playback`) after answer; the
+  dialplan plays `silence_stream://-1` (from `mod_tone_stream`) after answer; the
   module replaces those frames with AI audio. Any media-producing app works.
 - **Barge-in**: the Go pipeline sends `{"type":"clear"}` when the ASR reports
   new speech; the module flushes its playback buffer instantly.
@@ -433,7 +443,7 @@ module does not speak it. Use FreeSWITCH channel variables to add the token
 to the module's outbound HTTP headers:
 
 ```
-<action application="set" data="STREAM_EXTRA_HEADERS=Authorization:Bearer%20my-token"/>
+<action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer my-token"}'/>
 ```
 
 Then terminate auth at the LB (recommended) or use the module-side headers

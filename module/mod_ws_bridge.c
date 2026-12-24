@@ -199,9 +199,20 @@ SWITCH_STANDARD_API(stream_function)
                 int sampling = 8000;
                 switch_media_bug_flag_t flags = SMBF_READ_STREAM;
                 char *metadata = argc > 5 ? argv[5] : NULL;
-                if(metadata && (is_valid_utf8(argv[2]) != SWITCH_STATUS_SUCCESS)) {
+                if (!metadata) {
+                    /* Fall back to the channel variable, so callers can pass
+                     * arbitrary JSON without dialplan quoting problems. */
+                    const char *var = switch_channel_get_variable(switch_core_session_get_channel(lsession), METADATA_VAR);
+                    if (!zstr(var)) metadata = switch_core_session_strdup(lsession, var);
+                }
+                if (metadata && *metadata == '%') {
+                    /* Percent-encoded (JSON never starts with '%'). Decodes in
+                     * place; the return value is not the start of the string. */
+                    switch_url_decode(metadata);
+                }
+                if(metadata && (is_valid_utf8(metadata) != SWITCH_STATUS_SUCCESS)) {
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                                      "%s contains invalid utf8 characters\n", argv[2]);
+                                      "metadata contains invalid utf8 characters\n");
                     switch_core_session_rwunlock(lsession);
                     goto done;
                 }

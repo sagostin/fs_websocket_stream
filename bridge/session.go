@@ -87,8 +87,26 @@ func (s *Session) SendControl(msg ControlMessage) error {
 }
 
 // ClearPlayback sends a clear control message, flushing the module's
-// playback buffer. Used for barge-in when the caller starts speaking.
+// playback buffer. Used for barge-in when the caller starts speaking. Audio
+// still queued here is discarded too, so the clear is not stuck behind it.
 func (s *Session) ClearPlayback() error {
+	var control []writeRequest
+drain:
+	for n := len(s.writeQueue); n > 0; n-- {
+		select {
+		case req := <-s.writeQueue:
+			if req.mt != websocket.MessageBinary {
+				control = append(control, req)
+			}
+		default:
+			break drain
+		}
+	}
+	for _, req := range control {
+		if err := s.enqueue(req); err != nil {
+			return err
+		}
+	}
 	return s.SendControl(ControlMessage{Type: ControlClear})
 }
 

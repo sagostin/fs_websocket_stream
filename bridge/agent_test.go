@@ -165,11 +165,11 @@ func TestAgentForwarderAudioAndControl(t *testing.T) {
 	// Agent hangup -> ESL uuid_kill for the call.
 	agent.sendJSON(t, AgentMessage{Type: AgentMsgHangup})
 	deadline = time.Now().Add(2 * time.Second)
-	for esl.lastCmd != "uuid_kill call-42" && time.Now().Before(deadline) {
+	for esl.last() != "uuid_kill call-42" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if esl.lastCmd != "uuid_kill call-42" {
-		t.Fatalf("ESL cmd = %q, want uuid_kill call-42", esl.lastCmd)
+	if esl.last() != "uuid_kill call-42" {
+		t.Fatalf("ESL cmd = %q, want uuid_kill call-42", esl.last())
 	}
 }
 
@@ -195,8 +195,8 @@ func TestAgentForwarderStartCallContext(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("agent got no start frame")
 	}
-	if esl.lastCmd != "uuid_dump call-42" {
-		t.Fatalf("ESL cmd = %q, want uuid_dump call-42", esl.lastCmd)
+	if esl.last() != "uuid_dump call-42" {
+		t.Fatalf("ESL cmd = %q, want uuid_dump call-42", esl.last())
 	}
 }
 

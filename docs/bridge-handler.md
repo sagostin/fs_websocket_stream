@@ -83,7 +83,7 @@ Every callback receives a `*bridge.Session`. Useful methods
 | `s.Close()` | Terminate the session; the read pump will exit and `OnEnd` will fire. |
 
 `SendAudio` is non-blocking and loss-tolerant: the playback queue is
-bounded (`Options.PlaybackQueueSize`, default 100 ≈ 2 s of 20 ms frames),
+bounded (`Options.PlaybackQueueSize`, default 6000 ≈ 2 min of 20 ms frames),
 and on overflow it drops the oldest queued frame so a stalled consumer
 can't make audio latency grow without bound. See
 [`bridge/session.go:95`](../bridge/session.go:95).
@@ -215,8 +215,8 @@ func (h *myHandler) OnAudio(s *bridge.Session, pcm []byte) {
 }
 ```
 
-The module's playback buffer caps at 10 s with drop-oldest; `ClearPlayback`
-forces an immediate flush so barge-in is heard at the next frame boundary.
+The module buffers up to 2 minutes of audio (`STREAM_PLAYBACK_BUFFER_MS`),
+then drops the oldest; `ClearPlayback` forces an immediate flush so barge-in is heard at the next frame boundary.
 Don't sleep waiting for the flush — the next `SendAudio` from your
 pipeline will land in a freshly-cleared buffer.
 
@@ -238,9 +238,9 @@ _ = s.SendControl(bridge.ControlMessage{
 In the dialplan:
 
 ```xml
-<action application="set" data="api_on_answer=..."/>
 <action application="answer"/>
-<action application="endless_playback" data="/tmp/silence.wav"/>
+<action application="set" data="ws_bridge_result=${uuid_ws_bridge(${uuid} start ...)}"/>
+<action application="playback" data="silence_stream://-1"/>
 <!-- handle mod_ws_bridge::json custom events here -->
 ```
 

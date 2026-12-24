@@ -3,6 +3,7 @@ package bridge
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -59,6 +60,18 @@ func (s *fakeESLServer) handle(conn net.Conn) {
 		}
 		cmd := msg.headers["Content-Type"] // bare command line lands here
 		switch {
+		case strings.HasPrefix(cmd, "bgapi "):
+			c, job := strings.TrimPrefix(cmd, "bgapi "), msg.headers["Job-UUID"]
+			fmt.Fprintf(conn, "Content-Type: command/reply\nReply-Text: +OK Job-UUID: %s\nJob-UUID: %s\n\n", job, job)
+			switch c {
+			case "hang": // never finishes
+			case "drop":
+				return
+			case "busy":
+				s.pushEvent(conn, `{"Event-Name":"BACKGROUND_JOB","Job-UUID":"`+job+`","_body":"-ERR USER_BUSY\n"}`)
+			default:
+				s.pushEvent(conn, `{"Event-Name":"BACKGROUND_JOB","Job-UUID":"`+job+`","_body":"+OK `+c+`\n"}`)
+			}
 		case strings.HasPrefix(cmd, "auth "):
 			s.gotAuths <- strings.TrimPrefix(cmd, "auth ")
 			fmt.Fprint(conn, "Content-Type: command/reply\nReply-Text: +OK accepted\n\n")
@@ -68,6 +81,12 @@ func (s *fakeESLServer) handle(conn net.Conn) {
 			c := strings.TrimPrefix(cmd, "api ")
 			s.gotCmds <- c
 			body := "+OK " + c
+			if strings.HasPrefix(c, "uuid_kill missing") {
+				body = "-ERR No such channel!\n"
+			}
+			if c == "slow" {
+				time.Sleep(200 * time.Millisecond)
+			}
 			fmt.Fprintf(conn, "Content-Type: api/response\nContent-Length: %d\n\n%s", len(body), body)
 		}
 	}
@@ -122,6 +141,14 @@ func TestESLClientAuthAndAPI(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("server saw no api command")
 	}
+
+	// A failure reported in the reply body must reach control clients as
+	// ok:false.
+	cs := &ControlServer{ESL: client}
+	r := cs.execute(context.Background(), ControlCommand{ID: "1", Cmd: "hangup", Args: []byte(`{"uuid":"missing"}`)})
+	if r.OK || r.Error != "-ERR No such channel!" {
+		t.Fatalf("reply to failed command = %+v, want ok:false with the -ERR text", r)
+	}
 }
 
 func TestESLClientReconnects(t *testing.T) {
@@ -160,5 +187,77 @@ func TestESLClientAPIErrorsWhenDisconnected(t *testing.T) {
 	_, err := client.API(context.Background(), "status")
 	if err == nil {
 		t.Fatal("expected error when not connected")
+	}
+}
+
+func readyESLClient(t *testing.T) *ESLClient {
+	t.Helper()
+	client := NewESLClient(startFakeESL(t).addr(), "ClueCon", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); client.Close() })
+	go client.Run(ctx)
+	for deadline := time.Now().Add(3 * time.Second); !client.Ready(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("client not ready")
+		}
+	}
+	return client
+}
+
+func TestESLLateReplyIsNotMismatched(t *testing.T) {
+	client := readyESLClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := client.API(ctx, "slow"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("slow command err = %v", err)
+	}
+	// The reply to "slow" arrives first and must not be taken for this one's.
+	if got, err := client.API(context.Background(), "next"); err != nil || got != "+OK next" {
+		t.Fatalf("API(next) = %q, %v", got, err)
+	}
+}
+
+func TestESLBgAPI(t *testing.T) {
+	client := readyESLClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := func(cmd string) <-chan BgResult {
+		t.Helper()
+		ch, err := client.BgAPI(ctx, cmd)
+		if err != nil {
+			t.Fatalf("BgAPI(%s): %v", cmd, err)
+		}
+		return ch
+	}
+	wait := func(ch <-chan BgResult) BgResult {
+		t.Helper()
+		select {
+		case r := <-ch:
+			return r
+		case <-ctx.Done():
+			t.Fatal("no background result")
+			return BgResult{}
+		}
+	}
+
+	hung := start("hang")
+	if r := wait(start("quick")); r.Err != nil || r.Reply != "+OK quick" {
+		t.Errorf("quick = %+v", r)
+	}
+	if r := wait(start("busy")); r.Err == nil || r.Err.Error() != "-ERR USER_BUSY" {
+		t.Errorf("busy = %+v", r)
+	}
+	if got, err := client.API(ctx, "status"); err != nil || got != "+OK status" {
+		t.Errorf("API while a job is pending = %q, %v", got, err)
+	}
+	if _, err := client.BgAPI(ctx, "x\n\napi evil"); err == nil {
+		t.Error("command with line breaks accepted")
+	}
+	// Losing the connection releases everyone still waiting.
+	dropped := start("drop")
+	for _, ch := range []<-chan BgResult{hung, dropped} {
+		if r := wait(ch); !errors.Is(r.Err, ErrESLDisconnected) {
+			t.Errorf("result after disconnect = %+v", r)
+		}
 	}
 }

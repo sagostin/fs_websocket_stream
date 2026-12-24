@@ -45,7 +45,9 @@ type Options struct {
 	// Default "/stream".
 	Path string
 	// PlaybackQueueSize bounds queued downlink frames per session.
-	// Default 100 (about 2s of 20ms frames).
+	// Default 6000 (2 minutes of 20ms frames, matching the module's playback
+	// buffer): agents and TTS deliver whole replies faster than realtime, so
+	// a short queue would drop parts of a reply.
 	PlaybackQueueSize int
 	// Logger receives connection lifecycle logs. Default slog.Default().
 	Logger *slog.Logger
@@ -57,7 +59,7 @@ type Options struct {
 
 const (
 	defaultPath              = "/stream"
-	defaultPlaybackQueueSize = 100
+	defaultPlaybackQueueSize = 6000
 )
 
 // Server accepts mod_ws_bridge WebSocket connections and dispatches each to
@@ -65,7 +67,8 @@ const (
 type Server struct {
 	handler  Handler
 	opts     Options
-	sessions sync.Map // id -> *Session
+	sessions sync.Map       // id -> *Session
+	active   sync.WaitGroup // running serveWS calls, including OnEnd/Finish
 }
 
 // NewServer creates a Server dispatching sessions to h.
@@ -105,17 +108,26 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListenAndServe runs the server until ctx is cancelled or the server fails.
+// After cancellation it returns once active sessions have been drained.
 func (srv *Server) ListenAndServe(ctx context.Context, addr string) error {
 	httpSrv := &http.Server{Addr: addr, Handler: srv.HTTPHandler()}
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelDrain()
+		if err := srv.Drain(drainCtx); err != nil {
+			srv.opts.Logger.Warn("session drain incomplete", "err", err)
+		}
 	}()
 	srv.opts.Logger.Info("bridge listening", "addr", addr, "path", srv.opts.Path)
 	err := httpSrv.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {
+		<-drained // Shutdown makes ListenAndServe return before sessions end
 		return nil
 	}
 	return err
@@ -152,8 +164,8 @@ func (srv *Server) SessionsSnapshot() []*Session {
 	return out
 }
 
-// CloseAllSessions terminates every active session. Used during graceful
-// shutdown so handlers run their OnEnd and the recorder finalizes bundles.
+// CloseAllSessions terminates every active session without waiting for
+// handlers or the recorder to finish; use Drain for graceful shutdown.
 func (srv *Server) CloseAllSessions() {
 	srv.sessions.Range(func(_, v any) bool {
 		v.(*Session).Close()
@@ -161,7 +173,45 @@ func (srv *Server) CloseAllSessions() {
 	})
 }
 
+// Drain closes every active session and waits until each has fully ended:
+// handler OnEnd run, recording bundle finalized, audio.end published. Stop
+// accepting new connections first. Returns ctx's error if it expires.
+func (srv *Server) Drain(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		srv.active.Wait()
+		close(done)
+	}()
+
+	// Re-scan periodically: a connection accepted just before shutdown may
+	// not have registered its session yet. Sessions are closed concurrently
+	// because each close handshake can block on an unresponsive peer.
+	closing := make(map[*Session]bool)
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	for {
+		for _, s := range srv.SessionsSnapshot() {
+			if !closing[s] {
+				closing[s] = true
+				go s.Close()
+			}
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
 func (srv *Server) serveWS(w http.ResponseWriter, r *http.Request) {
+	// Added before the hijack so that http.Server.Shutdown returning means
+	// every accepted connection is already counted.
+	srv.active.Add(1)
+	defer srv.active.Done()
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// mod_audio_stream enables permessage-deflate by default.
 		CompressionMode: websocket.CompressionContextTakeover,

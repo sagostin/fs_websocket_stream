@@ -102,6 +102,10 @@ private:
                     iterator = iterator->next;
                 }
                 cJSON_Delete(headers_json);
+            } else {
+                switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                                  "(%s) STREAM_EXTRA_HEADERS is not a JSON object, no extra headers sent\n",
+                                  m_sessionId.c_str());
             }
         }
 
@@ -147,6 +151,18 @@ private:
         if (!tp || !tp->play_buffer || tp->cleanup_started) return;
 
         switch_mutex_lock(tp->play_mutex);
+
+        /* Warn once per overflow; re-arm after the buffer has half drained. */
+        const switch_size_t space = switch_buffer_freespace(tp->play_buffer);
+        if (space > switch_buffer_inuse(tp->play_buffer)) {
+            tp->play_overflow = 0;
+        }
+        if (space < len && !tp->play_overflow) {
+            tp->play_overflow = 1;
+            switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+                              "(%s) playback buffer full, dropping oldest audio; raise STREAM_PLAYBACK_BUFFER_MS\n",
+                              m_sessionId.c_str());
+        }
 
         while (switch_buffer_freespace(tp->play_buffer) < len &&
                switch_buffer_inuse(tp->play_buffer) > 0) {
@@ -280,14 +296,12 @@ private:
     }
 
     inline void send_initial_metadata(switch_core_session_t *session) {
-        auto *bug = get_media_bug(session);
-        if(bug) {
-            auto* tech_pvt = (private_t*) switch_core_media_bug_get_user_data(bug);
-            if(tech_pvt && strlen(tech_pvt->initialMetadata) > 0) {
-                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
-                                          "sending initial metadata %s\n", tech_pvt->initialMetadata);
-                writeText(tech_pvt->initialMetadata);
-            }
+        /* Read m_tech_pvt directly: the socket can open before start_capture
+         * has attached the media bug. */
+        if(m_tech_pvt && strlen(m_tech_pvt->initialMetadata) > 0) {
+            switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+                                      "sending initial metadata %s\n", m_tech_pvt->initialMetadata);
+            writeText(m_tech_pvt->initialMetadata);
         }
     }
 
@@ -345,7 +359,7 @@ namespace {
 
     switch_status_t stream_data_init(private_t *tech_pvt, switch_core_session_t *session, char *wsUri,
                                      uint32_t sampling, int desiredSampling, int channels, char *metadata, responseHandler_t responseHandler,
-                                     int deflate, int heart_beat, bool suppressLog, int rtp_packets, const char* extra_headers,
+                                     int deflate, int heart_beat, bool suppressLog, int rtp_packets, int play_buffer_ms, const char* extra_headers,
                                      const char *tls_cafile, const char* tls_keyfile, const char *tls_certfile,
                                      bool tls_disable_hostname_validation)
     {
@@ -404,15 +418,15 @@ namespace {
         tech_pvt->channels = channels;
         tech_pvt->audio_paused = 0;
 
-        if (metadata) strncpy(tech_pvt->initialMetadata, metadata, MAX_METADATA_LEN);
+        if (metadata) {
+            if (strlen(metadata) >= MAX_METADATA_LEN) {
+                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                                  "(%s) metadata truncated to %d bytes\n", tech_pvt->sessionId, MAX_METADATA_LEN - 1);
+            }
+            strncpy(tech_pvt->initialMetadata, metadata, MAX_METADATA_LEN - 1);
+        }
 
         const size_t buflen = (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * rtp_packets);
-
-        auto sp = AudioStreamer::create(tech_pvt, tech_pvt->ws_uri, responseHandler, deflate, heart_beat,
-                                        suppressLog, extra_headers, tls_cafile, tls_keyfile,
-                                        tls_certfile, tls_disable_hostname_validation);
-
-        tech_pvt->pAudioStreamer = new std::shared_ptr<AudioStreamer>(sp);
 
         switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED, pool);
         switch_mutex_init(&tech_pvt->play_mutex, SWITCH_MUTEX_NESTED, pool);
@@ -423,12 +437,14 @@ namespace {
             return SWITCH_STATUS_FALSE;
         }
 
-        /* Downlink playback buffer: capped at MAX_PLAY_BUFFER_MS of PCM at
-         * the streaming rate; dl_stash holds audio already resampled to the
-         * channel write rate (sized for the same duration at up to 48kHz). */
-        const size_t play_buflen = (size_t)desiredSampling * 2 * channels * (MAX_PLAY_BUFFER_MS / 1000);
-        const size_t stash_buflen = (size_t)48000 * 2 * channels * (MAX_PLAY_BUFFER_MS / 1000);
-        if (switch_buffer_create(pool, &tech_pvt->play_buffer, play_buflen) != SWITCH_STATUS_SUCCESS ||
+        /* Downlink playback buffer: grows on demand up to play_buffer_ms of
+         * PCM at the streaming rate. dl_stash holds audio already resampled
+         * to the channel write rate; it is only topped up to one frame at a
+         * time, so one second at up to 48kHz is ample. */
+        const size_t bytes_per_sec = (size_t)desiredSampling * 2 * channels;
+        const size_t play_buflen = bytes_per_sec * play_buffer_ms / 1000;
+        const size_t stash_buflen = (size_t)48000 * 2 * channels;
+        if (switch_buffer_create_dynamic(&tech_pvt->play_buffer, bytes_per_sec, bytes_per_sec, play_buflen) != SWITCH_STATUS_SUCCESS ||
             switch_buffer_create(pool, &tech_pvt->dl_stash, stash_buflen) != SWITCH_STATUS_SUCCESS) {
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
                 "%s: Error creating playback buffers.\n", tech_pvt->sessionId);
@@ -447,6 +463,14 @@ namespace {
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%s) no resampling needed for this call\n", tech_pvt->sessionId);
         }
 
+        /* Connect last: callbacks run on the socket thread as soon as this
+         * returns, or earlier, and use the buffers and mutexes above. */
+        auto sp = AudioStreamer::create(tech_pvt, tech_pvt->ws_uri, responseHandler, deflate, heart_beat,
+                                        suppressLog, extra_headers, tls_cafile, tls_keyfile,
+                                        tls_certfile, tls_disable_hostname_validation);
+
+        tech_pvt->pAudioStreamer = new std::shared_ptr<AudioStreamer>(sp);
+
         switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "(%s) stream_data_init\n", tech_pvt->sessionId);
 
         return SWITCH_STATUS_SUCCESS;
@@ -462,6 +486,9 @@ namespace {
         if (tech_pvt->dl_resampler) {
             speex_resampler_destroy(tech_pvt->dl_resampler);
             tech_pvt->dl_resampler = nullptr;
+        }
+        if (tech_pvt->play_buffer) {
+            switch_buffer_destroy(&tech_pvt->play_buffer);
         }
         if (tech_pvt->mutex) {
             switch_mutex_destroy(tech_pvt->mutex);
@@ -612,7 +639,9 @@ extern "C" {
                                         char* metadata,
                                         void **ppUserData)
     {
-        int deflate, heart_beat;
+        int deflate = 0;     // 1 disables permessage-deflate (libwsc enables it by default)
+        int heart_beat = 0;  // ping interval in seconds; 0 = no pings
+        int play_buffer_ms = DEFAULT_PLAY_BUFFER_MS;
         bool suppressLog = false;
         const char* buffer_size;
         const char* extra_headers;
@@ -644,8 +673,22 @@ extern "C" {
         if (heartBeat) {
             char *endptr;
             long value = strtol(heartBeat, &endptr, 10);
-            if (*endptr == '\0' && value <= INT_MAX && value >= INT_MIN) {
+            if (endptr != heartBeat && *endptr == '\0' && value >= 0 && value <= INT_MAX) {
                 heart_beat = (int) value;
+            }
+        }
+
+        const char* playBuffer = switch_channel_get_variable(channel, "STREAM_PLAYBACK_BUFFER_MS");
+        if (playBuffer) {
+            char *endptr;
+            long value = strtol(playBuffer, &endptr, 10);
+            if (*endptr == '\0' && value >= MIN_PLAY_BUFFER_MS && value <= MAX_PLAY_BUFFER_MS) {
+                play_buffer_ms = (int) value;
+            } else {
+                switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING,
+                                  "%s: STREAM_PLAYBACK_BUFFER_MS must be %d-%d, got %s. Using default %d.\n",
+                                  switch_channel_get_name(channel), MIN_PLAY_BUFFER_MS, MAX_PLAY_BUFFER_MS,
+                                  playBuffer, DEFAULT_PLAY_BUFFER_MS);
             }
         }
 
@@ -669,7 +712,7 @@ extern "C" {
             return SWITCH_STATUS_FALSE;
         }
         if (SWITCH_STATUS_SUCCESS != stream_data_init(tech_pvt, session, wsUri, samples_per_second, sampling, channels,
-                                                        metadata, responseHandler, deflate, heart_beat, suppressLog, rtp_packets,
+                                                        metadata, responseHandler, deflate, heart_beat, suppressLog, rtp_packets, play_buffer_ms,
                                                         extra_headers, tls_cafile, tls_keyfile, tls_certfile,
                                                         tls_disable_hostname_validation)) {
             destroy_tech_pvt(tech_pvt);

@@ -92,20 +92,26 @@ Args:
 | `ext` | when no `app` | Dialplan extension. Defaults to `9999`. |
 | `app` | no | Run an application on answer instead of the dialplan (e.g. `park`, `voicemail`). |
 | `cid` | no | Outbound caller ID number (sets `origination_caller_id_number`). |
-| `vars` | no | Extra originate channel variables (`{k=v,...}`). Values must not contain `,` or `}`. |
-| `metadata` | no | JSON set as the `ws_bridge_metadata` channel variable; the stock dialplan forwards it as the stream metadata, so the agent app receives it in its `metadata` frame. |
+| `vars` | no | Extra originate channel variables. Values may contain spaces and commas, but not quotes, backslashes, braces or line breaks (the command is refused). |
+| `metadata` | no | Any JSON, up to 8191 bytes. Set (percent-encoded) as the `ws_bridge_metadata` channel variable; `mod_ws_bridge` decodes it and sends it as the stream metadata when `start` is given none, so the agent app receives it in its `metadata` frame. |
 
-A successful reply carries the new call's UUID in `uuid` (parsed from the
-`+OK <uuid>` response), so you can correlate it with later events and
-agent sockets without string-parsing `result`:
+A successful reply carries the new call's UUID in `uuid`, so you can
+correlate it with later events and agent sockets, or `hangup` the call while
+it is still ringing:
 
 ```jsonc
 {"id":"1","ok":true,"result":"+OK 7c1c9f2e-...","uuid":"7c1c9f2e-..."}
 ```
 
-The bridge does **not** wait for the new call to answer; if you need to
-know that, watch the `call.answer` event (and `call.hangup` with
-`hangup_cause` for no-answer/busy).
+The bridge does **not** wait for the new call to answer: `ok` means
+FreeSWITCH accepted the command. Watch for `call.answer`, or `call.failed`
+with a `cause` (`NO_ANSWER`, `USER_BUSY`, `INVALID_GATEWAY`, ...) if the call
+never connects. It is sent even when no channel was ever created, a case in
+which there is no `call.hangup`.
+
+Exception: if `dest` lists several legs (`a,b` or `a|b`), the UUID isn't
+known until one answers, so the reply arrives then and reports failure
+itself. Other commands are not held up meanwhile.
 
 ### `hangup`
 
@@ -173,6 +179,7 @@ in one stream — there's no per-event subscription. Filter on `event` /
 | `call.answer` | `CHANNEL_ANSWER` | same |
 | `call.hangup` | `CHANNEL_HANGUP_COMPLETE` | same + `hangup_cause` |
 | `call.destroy` | `CHANNEL_DESTROY` | same |
+| `call.failed` | An `originate` never connected | `{cause}` |
 | `call.bridge` / `call.unbridge` | `CHANNEL_BRIDGE` / `CHANNEL_UNBRIDGE` | same |
 | `audio.start` | First binary frame from module | `{session, rate, mix}` |
 | `audio.end` | Session ends | `{session}` |
@@ -187,7 +194,7 @@ Field reference:
 - `direction`: `Call-Direction` ESL header
 - `hangup_cause`: `Hangup-Cause` ESL header (only on `call.hangup`)
 
-Mapping logic: [`bridge/control.go:255`](../bridge/control.go:255).
+Mapping logic: `eslToCallEvent` in [`bridge/control.go`](../bridge/control.go).
 
 ### Custom events from agents
 

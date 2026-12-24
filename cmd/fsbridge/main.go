@@ -127,12 +127,7 @@ func main() {
 			logger.Error("agent mode requires -agent-url")
 			os.Exit(2)
 		}
-		handler = &bridge.AgentForwarder{
-			URL:    *agentURL,
-			ESL:    eslClient,
-			Bus:    bus,
-			Logger: logger,
-		}
+		handler = newAgentHandler(*agentURL, eslClient, bus, logger)
 	default:
 		logger.Error("unknown mode", "mode", *mode)
 		os.Exit(2)
@@ -150,8 +145,9 @@ func main() {
 	mux.HandleFunc("/healthz", bridge.HealthzHandler(srv))
 
 	if recorder != nil {
-		recorder.RegisterRoutes(mux)
-		logger.Info("recording enabled", "dir", *recordDir, "retention", *recordRetention)
+		mountRecordings(mux, recorder, *authToken)
+		logger.Info("recording enabled", "dir", *recordDir, "retention", *recordRetention,
+			"auth", *authToken != "")
 	}
 
 	if eslClient != nil {
@@ -166,16 +162,12 @@ func main() {
 			"auth", *authToken != "")
 	}
 
-	if recorder != nil && *authToken != "" {
-		// Wrap the recordings routes with the same auth middleware.
-		recordingMux := http.NewServeMux()
-		recorder.RegisterRoutes(recordingMux)
-		mux.Handle("/recordings/", bridge.AuthMiddleware(*authToken, recordingMux))
-	}
-
 	httpSrv := &http.Server{Addr: *addr, Handler: mux}
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
+		stop() // a second signal kills the process immediately
 		logger.Info("shutting down")
 
 		// Stop accepting new connections; let existing requests complete.
@@ -185,11 +177,11 @@ func main() {
 
 		// Drain active sessions so recorder finalizes, handlers run OnEnd,
 		// and bus subscribers see audio.end events.
-		srv.CloseAllSessions()
-
-		// Wait briefly for OnEnd goroutines to finish (recorder writes,
-		// Finish() finalizes, captureEvents drains).
-		time.Sleep(2 * time.Second)
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelDrain()
+		if err := srv.Drain(drainCtx); err != nil {
+			logger.Warn("session drain incomplete", "err", err)
+		}
 
 		if eslClient != nil {
 			eslClient.Close()
@@ -204,6 +196,29 @@ func main() {
 		logger.Error("server failed", "err", err)
 		os.Exit(1)
 	}
+	// ListenAndServe returns as soon as Shutdown starts; wait for the drain.
+	<-stopped
+}
+
+// newAgentHandler builds the agent-mode handler. esl may be nil: it is only
+// assigned when set, since a nil *ESLClient stored in the ESLAPI interface
+// would compare non-nil and be called.
+func newAgentHandler(url string, esl *bridge.ESLClient, bus *bridge.EventBus, logger *slog.Logger) *bridge.AgentForwarder {
+	h := &bridge.AgentForwarder{URL: url, Bus: bus, Logger: logger}
+	if esl != nil {
+		h.ESL = esl
+	}
+	return h
+}
+
+// mountRecordings serves the recording API on mux, behind the auth
+// middleware (a no-op when token is empty).
+func mountRecordings(mux *http.ServeMux, rec *bridge.Recorder, token string) {
+	inner := http.NewServeMux()
+	rec.RegisterRoutes(inner)
+	h := bridge.AuthMiddleware(token, inner)
+	mux.Handle("/recordings", h)
+	mux.Handle("/recordings/", h)
 }
 
 // statsHandler wraps EchoHandler and periodically logs frame counts so

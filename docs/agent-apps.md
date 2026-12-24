@@ -105,17 +105,16 @@ The sequence, end to end:
 
 1. The bridge runs `originate` over ESL. The reply carries the new call's
    UUID: `{"id":"call-1","ok":true,"result":"+OK <uuid>","uuid":"<uuid>"}`.
-2. FreeSWITCH rings the destination. Watch `call.answer` / `call.hangup`
-   (with `hangup_cause`) on the same `/control` socket to learn the
-   outcome — the originate reply itself doesn't mean anyone answered.
+2. FreeSWITCH rings the destination. Watch `call.answer` / `call.failed`
+   (with `cause`) on the same `/control` socket to learn the outcome — the
+   originate reply itself doesn't mean anyone answered.
 3. On answer, the called leg hits the dialplan extension, which starts the
    media stream. The bridge then dials **your agent** exactly like an
    inbound call: new per-call WebSocket, `start` frame with
    `direction: "outbound"` and `destination` set to the dialed number.
 4. The `metadata` you passed to `originate` is set as the
-   `ws_bridge_metadata` channel variable; the stock dialplan
-   (`examples/freeswitch/dialplan-9999.xml`) forwards it as the stream
-   metadata, so it arrives in the agent's `metadata` frame. Use it for
+   `ws_bridge_metadata` channel variable (percent-encoded); the module
+   decodes it and sends it as the stream metadata, so it arrives in the agent's `metadata` frame. Use it for
    customer IDs, campaign tags, CRM context — anything the agent needs to
    personalize the call.
 
@@ -126,8 +125,8 @@ needs them:
 {"id":"call-2","cmd":"originate","args":{"dest":"...","vars":{"account":"acme","tries":"1"}}}
 ```
 
-Note: variable values must not contain `,` or `}` — FreeSWITCH would split
-them as separators in the originate variable block.
+Values may contain spaces and commas, but not quotes, backslashes, braces or
+line breaks; put anything structured in `metadata`, which takes any JSON.
 
 ## Routing calls to different agents
 

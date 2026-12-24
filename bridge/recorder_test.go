@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"net/http"
@@ -253,5 +254,84 @@ func TestRecordingCompleteEvent(t *testing.T) {
 		case <-deadline:
 			t.Fatal("no recording.complete event")
 		}
+	}
+}
+
+func TestRecorderPadsAgentTrackWithSilence(t *testing.T) {
+	dir := t.TempDir()
+	rec, err := NewRecorder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestSession("call-pad")
+	rec.Begin(s)
+	// Longer than one 64 KiB finalize chunk, with the agent track ending
+	// mid-chunk.
+	const callerLen, agentLen = 192 * 1024, 80000
+	rec.Uplink(s, make([]byte, callerLen))
+	rec.Downlink(s, bytes.Repeat([]byte{1}, agentLen))
+	rec.Finish(s)
+
+	wav, err := os.ReadFile(filepath.Join(dir, "call-pad", "audio.wav"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := wav[44:]
+	if len(data) != 2*callerLen {
+		t.Fatalf("data length = %d, want %d", len(data), 2*callerLen)
+	}
+	for i := 0; i < callerLen; i++ {
+		want := byte(0)
+		if i < agentLen {
+			want = 1
+		}
+		if got := data[(i/2)*4+2+i%2]; got != want {
+			t.Fatalf("agent track byte %d = %d, want %d", i, got, want)
+		}
+	}
+}
+
+func TestRecordingsRejectDotNames(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "rec")
+	rec, err := NewRecorder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(parent, "meta.json")
+	inside := filepath.Join(dir, "call", "meta.json")
+	os.MkdirAll(filepath.Dir(inside), 0o755)
+	for _, f := range []string{outside, inside} {
+		if err := os.WriteFile(f, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mux := http.NewServeMux()
+	rec.RegisterRoutes(mux)
+
+	for _, name := range []string{"%2e", "%2e%2e", "%2e%2f%2e"} {
+		for _, r := range []struct{ method, path string }{
+			{"DELETE", "/recordings/" + name},
+			{"GET", "/recordings/" + name + "/meta.json"},
+		} {
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(r.method, r.path, nil))
+			if w.Code != http.StatusNotFound {
+				t.Errorf("%s %s = %d, want 404", r.method, r.path, w.Code)
+			}
+		}
+	}
+	for _, f := range []string{outside, inside} {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("%s was removed", f)
+		}
+	}
+
+	// A call UUID of ".." must not record outside the root either.
+	s := newTestSession("..")
+	rec.Begin(s)
+	rec.Finish(s)
+	if _, err := os.Stat(filepath.Join(dir, "session-"+s.ID(), "meta.json")); err != nil {
+		t.Errorf("bundle not stored under the session id: %v", err)
 	}
 }
