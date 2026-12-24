@@ -275,8 +275,8 @@ func (cr *callRecording) finalizeWAV(callerBytes, agentBytes int64) error {
 		if _, err := io.ReadFull(caller, cbuf[:n]); err != nil {
 			return err
 		}
-		an, _ := io.ReadFull(agent, abuf[:n]) // short read: rest stays zero (silence)
-		_ = an
+		an, _ := io.ReadFull(agent, abuf[:n])
+		clear(abuf[an:n]) // short read: the rest still holds the previous chunk
 		for i := int64(0); i < n; i += 2 {
 			ibuf[2*i] = cbuf[i]
 			ibuf[2*i+1] = cbuf[i+1]
@@ -347,9 +347,10 @@ func writeMeta(cr *callRecording, metadata json.RawMessage, ended time.Time, cal
 	_ = os.WriteFile(filepath.Join(cr.dir, "meta.json"), data, 0o644)
 }
 
-// sanitizeName restricts bundle dir names to a safe character set.
+// sanitizeName restricts bundle dir names to a safe character set. It returns
+// "" for names that would resolve to the recording root or its parent.
 func sanitizeName(s string) string {
-	return strings.Map(func(r rune) rune {
+	name := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
 			r == '-', r == '_', r == '.':
@@ -357,6 +358,10 @@ func sanitizeName(s string) string {
 		}
 		return -1
 	}, s)
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
 }
 
 // sweepLoop periodically applies retention policy.

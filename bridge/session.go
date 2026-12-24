@@ -16,6 +16,7 @@ var ErrSessionClosed = errors.New("bridge: session closed")
 type writeRequest struct {
 	mt   websocket.MessageType
 	data []byte
+	mark bool // a ControlMark
 }
 
 // Session represents a single call's WebSocket connection from FreeSWITCH.
@@ -83,12 +84,37 @@ func (s *Session) SendAudio(pcm []byte) error {
 
 // SendControl queues a JSON control message (e.g. ControlClear for barge-in).
 func (s *Session) SendControl(msg ControlMessage) error {
-	return s.enqueue(writeRequest{mt: websocket.MessageText, data: msg.Marshal()})
+	return s.enqueue(writeRequest{mt: websocket.MessageText, data: msg.Marshal(), mark: msg.Type == ControlMark})
+}
+
+// Mark asks the module to report a PlaybackMark event with this name once the
+// caller has heard all audio sent so far. See PlaybackHandler.
+func (s *Session) Mark(name string) error {
+	return s.SendControl(ControlMessage{Type: ControlMark, Name: name})
 }
 
 // ClearPlayback sends a clear control message, flushing the module's
-// playback buffer. Used for barge-in when the caller starts speaking.
+// playback buffer. Used for barge-in when the caller starts speaking. Audio
+// still queued here is discarded too, so the clear is not stuck behind it,
+// along with its marks, which would otherwise be reported as heard.
 func (s *Session) ClearPlayback() error {
+	var control []writeRequest
+drain:
+	for n := len(s.writeQueue); n > 0; n-- {
+		select {
+		case req := <-s.writeQueue:
+			if req.mt != websocket.MessageBinary && !req.mark {
+				control = append(control, req)
+			}
+		default:
+			break drain
+		}
+	}
+	for _, req := range control {
+		if err := s.enqueue(req); err != nil {
+			return err
+		}
+	}
 	return s.SendControl(ControlMessage{Type: ControlClear})
 }
 

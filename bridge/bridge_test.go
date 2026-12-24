@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,5 +222,108 @@ func TestSendAfterClose(t *testing.T) {
 	s.closeOnce.Do(func() { close(s.done) })
 	if err := s.SendAudio([]byte{1, 2}); err != ErrSessionClosed {
 		t.Fatalf("SendAudio after close = %v, want ErrSessionClosed", err)
+	}
+}
+
+// slowEndHandler makes OnEnd slow enough that Drain must really wait for it.
+type slowEndHandler struct {
+	BaseHandler
+	started chan struct{}
+	ended   atomic.Int32
+}
+
+func (h *slowEndHandler) OnStart(*Session) { h.started <- struct{}{} }
+func (h *slowEndHandler) OnEnd(*Session, error) {
+	time.Sleep(200 * time.Millisecond)
+	h.ended.Add(1)
+}
+
+func TestDrainWaitsForSessionEnd(t *testing.T) {
+	h := &slowEndHandler{started: make(chan struct{}, 2)}
+	srv := NewServer(h, nil)
+	for i := 0; i < 2; i++ {
+		conn := dial(t, srv, "/stream?rate=16000")
+		go conn.Read(context.Background()) // answer the close handshake
+		<-h.started
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if n := h.ended.Load(); n != 2 {
+		t.Fatalf("OnEnd completed for %d sessions when Drain returned, want 2", n)
+	}
+}
+
+func TestLongReplyBurstIsNotDropped(t *testing.T) {
+	// A whole 60s reply queued at once, before the write pump runs.
+	s := &Session{
+		writeQueue: make(chan writeRequest, NewServer(nil, nil).opts.PlaybackQueueSize),
+		done:       make(chan struct{}),
+	}
+	const frames = 60 * 50
+	for i := 0; i < frames; i++ {
+		if err := s.SendAudio(make([]byte, 640)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(s.writeQueue); got != frames {
+		t.Fatalf("queued %d of %d frames", got, frames)
+	}
+}
+
+func TestClearPlaybackDiscardsQueuedAudio(t *testing.T) {
+	s := &Session{writeQueue: make(chan writeRequest, 8), done: make(chan struct{})}
+	_ = s.SendAudio([]byte{1, 2})
+	_ = s.SendControl(ControlMessage{Type: ControlError, Message: "kept"})
+	_ = s.Mark("unheard")
+	_ = s.SendAudio([]byte{3, 4})
+	if err := s.ClearPlayback(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for len(s.writeQueue) > 0 {
+		req := <-s.writeQueue
+		got = append(got, string(req.data))
+	}
+	want := []string{`{"type":"error","message":"kept"}`, `{"type":"clear"}`}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("queue after clear = %q, want %q", got, want)
+	}
+}
+
+type playbackRecorder struct {
+	*recordingHandler
+	events chan PlaybackEvent
+}
+
+func (h *playbackRecorder) OnPlayback(s *Session, ev PlaybackEvent) { h.events <- ev }
+
+func TestPlaybackEventsAreNotMetadata(t *testing.T) {
+	h := &playbackRecorder{newRecordingHandler(), make(chan PlaybackEvent, 1)}
+	conn := dial(t, NewServer(h, nil), "/stream")
+	s := <-h.onStart
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, frame := range []string{
+		`{"type":"playback","mine":1}`, // the caller's own metadata
+		`{"type":"ws_bridge.playback","event":"mark","name":"m1","played_ms":40,"total_played_ms":90}`,
+	} {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case ev := <-h.events:
+		if ev != (PlaybackEvent{Event: PlaybackMark, Name: "m1", PlayedMs: 40, TotalPlayedMs: 90}) {
+			t.Errorf("event = %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal("no playback event")
+	}
+	if got := string(s.Metadata()); got != `{"type":"playback","mine":1}` {
+		t.Errorf("metadata = %s", got)
 	}
 }

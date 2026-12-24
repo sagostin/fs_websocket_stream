@@ -18,6 +18,7 @@ import (
 type fakeAgent struct {
 	started  chan AgentMessage
 	audioIn  chan []byte
+	playback chan AgentMessage
 	mu       sync.Mutex
 	conn     *websocket.Conn
 	metadata [][]byte
@@ -26,8 +27,9 @@ type fakeAgent struct {
 func newFakeAgent(t *testing.T) (*fakeAgent, string) {
 	t.Helper()
 	fa := &fakeAgent{
-		started: make(chan AgentMessage, 1),
-		audioIn: make(chan []byte, 64),
+		started:  make(chan AgentMessage, 1),
+		audioIn:  make(chan []byte, 64),
+		playback: make(chan AgentMessage, 4),
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -58,6 +60,8 @@ func newFakeAgent(t *testing.T) (*fakeAgent, string) {
 				fa.mu.Lock()
 				fa.metadata = append(fa.metadata, msg.Data)
 				fa.mu.Unlock()
+			case AgentMsgPlayback:
+				fa.playback <- msg
 			case AgentMsgStop:
 				return
 			}
@@ -165,11 +169,11 @@ func TestAgentForwarderAudioAndControl(t *testing.T) {
 	// Agent hangup -> ESL uuid_kill for the call.
 	agent.sendJSON(t, AgentMessage{Type: AgentMsgHangup})
 	deadline = time.Now().Add(2 * time.Second)
-	for esl.lastCmd != "uuid_kill call-42" && time.Now().Before(deadline) {
+	for esl.last() != "uuid_kill call-42" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if esl.lastCmd != "uuid_kill call-42" {
-		t.Fatalf("ESL cmd = %q, want uuid_kill call-42", esl.lastCmd)
+	if esl.last() != "uuid_kill call-42" {
+		t.Fatalf("ESL cmd = %q, want uuid_kill call-42", esl.last())
 	}
 }
 
@@ -195,8 +199,8 @@ func TestAgentForwarderStartCallContext(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("agent got no start frame")
 	}
-	if esl.lastCmd != "uuid_dump call-42" {
-		t.Fatalf("ESL cmd = %q, want uuid_dump call-42", esl.lastCmd)
+	if esl.last() != "uuid_dump call-42" {
+		t.Fatalf("ESL cmd = %q, want uuid_dump call-42", esl.last())
 	}
 }
 
@@ -304,5 +308,37 @@ func TestAgentForwarderDialFailureClosesSession(t *testing.T) {
 	_, _, err := conn.Read(ctx)
 	if err == nil {
 		t.Fatal("expected read error after agent dial failure")
+	}
+}
+
+func TestAgentMarkRoundTrip(t *testing.T) {
+	agent, agentURL := newFakeAgent(t)
+	conn := moduleClient(t, NewServer(&AgentForwarder{URL: agentURL}, nil))
+	<-agent.started
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	agent.sendJSON(t, AgentMessage{Type: AgentMsgMark, Name: "bye"})
+	_, data, err := conn.Read(ctx)
+	if err != nil || string(data) != `{"type":"mark","name":"bye"}` {
+		t.Fatalf("module got %s, %v", data, err)
+	}
+	// played_ms 0 must still be present for the agent.
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ws_bridge.playback","event":"mark","name":"bye","played_ms":0,"total_played_ms":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-agent.playback:
+		got, _ := json.Marshal(msg)
+		if string(got) != `{"type":"playback","name":"bye","event":"mark","played_ms":0,"total_played_ms":0}` {
+			t.Errorf("agent got %s", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("agent got no playback event")
+	}
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	if len(agent.metadata) != 0 {
+		t.Errorf("playback event forwarded as metadata: %s", agent.metadata)
 	}
 }

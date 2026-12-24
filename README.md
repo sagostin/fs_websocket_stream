@@ -12,9 +12,9 @@ Two components:
 
 The module is derived from the MIT-licensed community edition of
 [mod_audio_stream](https://github.com/amigniter/mod_audio_stream), extended
-with the downlink playback half (a feature that upstream only ships in its
-closed-source commercial edition, capped at 10 concurrent channels). No such
-limits here.
+with the downlink playback half. Upstream's own bidirectional builds are free
+up to 10 concurrent channels and need a commercial license beyond that. No
+such limits here.
 
 ## Documentation
 
@@ -72,12 +72,18 @@ One WebSocket connection per call.
   `?rate=<hz>&mix=<mono|mixed|stereo>&uuid=<call-uuid>` to the URL query so
   the server knows the format and the call correlation ID.
 
+- Text frames `{"type":"ws_bridge.playback",...}`: what the caller has
+  actually heard, as `event` `mark`, `completed` or `cleared` with
+  `played_ms` (since the previous mark or clear) and `total_played_ms`. The
+  same JSON is the body of the `mod_ws_bridge::playback` FreeSWITCH event.
+
 **Bridge → module**
 
 - Binary frames: raw L16 PCM at the same rate — played to the caller. The
-  module buffers (10 s cap, drop-oldest) and resamples to the channel rate.
+  module buffers (2 min cap by default, drop-oldest) and resamples to the channel rate.
 - Text frames: JSON control. `{"type":"clear"}` flushes the playback buffer
-  immediately (barge-in). Any other JSON is surfaced as a
+  immediately (barge-in); `{"type":"mark","name":"x"}` is reported back once
+  everything sent before it has been played. Any other JSON is surfaced as a
   `mod_ws_bridge::json` FreeSWITCH event.
 
 ## Quickstart
@@ -156,6 +162,7 @@ fsbridge connects to `-agent-url` with `?uuid=<fs-call-uuid>&session=<id>&rate=1
  "caller":"+15551234567","destination":"9999","direction":"inbound"}  // context via ESL uuid_dump, when -esl-addr is set
 {"type":"metadata","data":{...}}   // call metadata from the dialplan, if any
 // binary frames: caller audio, L16 PCM
+{"type":"playback","event":"mark","name":"bye","played_ms":1840,"total_played_ms":9200}  // caller heard up to the mark
 {"type":"stop"}                    // call/stream ended
 ```
 
@@ -164,6 +171,7 @@ fsbridge connects to `-agent-url` with `?uuid=<fs-call-uuid>&session=<id>&rate=1
 ```jsonc
 // binary frames: AI audio (L16 PCM) to play to the caller
 {"type":"clear"}                                // flush caller playback (barge-in)
+{"type":"mark","name":"bye"}                    // tell me when the caller has heard this far
 {"type":"hangup"}                               // end the call (needs -esl-addr)
 {"type":"event","name":"transcript","data":{...}} // republished to /control subscribers
 ```
@@ -218,7 +226,8 @@ out. One JSON message per frame.
 // Place a call. dest is any FS dial string; the called leg lands on
 // extension ext (default 9999, i.e. the AI bridge) in context default.
 // The reply carries the new call's uuid; vars/metadata are set as channel
-// variables (metadata reaches the agent via the dialplan's metadata arg).
+// variables (the module sends metadata to the agent). It doesn't wait for
+// an answer: watch for call.answer or call.failed.
 {"id":"1","cmd":"originate","args":{"dest":"sofia/gateway/trunk/18005551212","ext":"9999","cid":"15551234567",
   "vars":{"account":"acme"},"metadata":"{\"customer_id\":\"42\"}"}}
 // ...or run an app instead of hunting the dialplan:
@@ -235,6 +244,7 @@ out. One JSON message per frame.
 **Events** pushed to every connected control client:
 
 ```jsonc
+{"event":"call.failed","uuid":"...","data":{"cause":"USER_BUSY"}}        // originate never connected
 {"event":"call.create"|"call.answer"|"call.hangup"|"call.destroy"|"call.bridge"|"call.unbridge",
  "uuid":"...", "data":{"caller":"...","destination":"...","direction":"...","hangup_cause":"..."}}
 {"event":"audio.start"|"audio.end","uuid":"...","data":{"session":"...","rate":16000,"mix":"mono"}}
@@ -280,11 +290,20 @@ uuid_ws_bridge <uuid> pause | resume          # pause/resume uplink
 uuid_ws_bridge <uuid> send_text <text>        # send a text frame to the bridge
 ```
 
+Without `[metadata]`, `start` sends the `ws_bridge_metadata` channel variable
+if set (JSON, optionally percent-encoded).
+
 Channel variables (same semantics as mod_audio_stream):
 `STREAM_BUFFER_SIZE`, `STREAM_HEART_BEAT`, `STREAM_SUPPRESS_LOG`,
-`STREAM_MESSAGE_DEFLATE`, `STREAM_EXTRA_HEADERS`, `STREAM_TLS_*`.
+`STREAM_MESSAGE_DEFLATE` (`true` *disables* compression),
+`STREAM_EXTRA_HEADERS` (a JSON object), `STREAM_TLS_*`.
 
-Events: `mod_ws_bridge::connect` / `::disconnect` / `::error` / `::json`.
+Added by this module: `STREAM_PLAYBACK_BUFFER_MS` — cap on buffered downlink
+audio, 1000–600000, default 120000. Set it above your longest single reply;
+past the cap the oldest audio is dropped and a warning is logged.
+
+Events: `mod_ws_bridge::connect` / `::disconnect` / `::error` / `::json` /
+`::playback`.
 
 ## Recording
 
@@ -332,7 +351,7 @@ bridge instance.
 If you need encryption directly between FreeSWITCH and the bridge (no LB),
 rebuild the module with TLS (`cmake -DUSE_TLS=ON ...`) and use a `wss://`
 URL; tune with the `STREAM_TLS_*` channel variables. Set
-`STREAM_HEART_BEAT` (e.g. 30s) to keep idle-but-open calls alive through
+`STREAM_HEART_BEAT` in seconds (e.g. `30`) to keep idle-but-open calls alive through
 proxies.
 
 ## Scaling topologies
@@ -384,7 +403,7 @@ built yet.
 
 - **Keep the write path alive.** A parked FreeSWITCH channel produces no
   outbound media, so the module's injection would never run. The example
-  dialplan plays endless silence (`endless_playback`) after answer; the
+  dialplan plays `silence_stream://-1` (from `mod_tone_stream`) after answer; the
   module replaces those frames with AI audio. Any media-producing app works.
 - **Barge-in**: the Go pipeline sends `{"type":"clear"}` when the ASR reports
   new speech; the module flushes its playback buffer instantly.
@@ -433,7 +452,7 @@ module does not speak it. Use FreeSWITCH channel variables to add the token
 to the module's outbound HTTP headers:
 
 ```
-<action application="set" data="STREAM_EXTRA_HEADERS=Authorization:Bearer%20my-token"/>
+<action application="set" data='STREAM_EXTRA_HEADERS={"Authorization":"Bearer my-token"}'/>
 ```
 
 Then terminate auth at the LB (recommended) or use the module-side headers

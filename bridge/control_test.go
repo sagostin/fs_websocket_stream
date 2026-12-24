@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 
 // fakeESL implements ESLAPI for control tests.
 type fakeESL struct {
+	mu      sync.Mutex
 	lastCmd string
 	reply   string
 	err     error
@@ -20,8 +24,16 @@ type fakeESL struct {
 }
 
 func (f *fakeESL) API(ctx context.Context, cmd string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastCmd = cmd
 	return f.reply, f.err
+}
+
+func (f *fakeESL) last() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastCmd
 }
 
 func (f *fakeESL) Events() <-chan ESLEvent { return f.events }
@@ -79,7 +91,7 @@ func TestControlCommands(t *testing.T) {
 			"originate loopback/9999 &park"},
 		{ControlCommand{ID: "8", Cmd: "originate", Args: json.RawMessage(
 			`{"dest":"sofia/gateway/twilio/18005551212","cid":"15551234567","vars":{"account":"acme","tries":"1"},"metadata":"{\"customer_id\":\"42\"}"}`)},
-			`originate {origination_caller_id_number=15551234567,account=acme,tries=1,ws_bridge_metadata={"customer_id":"42"}}sofia/gateway/twilio/18005551212 9999 XML default`},
+			`originate {origination_caller_id_number=15551234567,account=acme,tries=1,ws_bridge_metadata=%7B%22customer_id%22%3A%2242%22%7D}sofia/gateway/twilio/18005551212 9999 XML default`},
 	}
 	for _, tc := range cases {
 		reply := sendCommand(t, conn, tc.cmd)
@@ -89,8 +101,8 @@ func TestControlCommands(t *testing.T) {
 		if reply.ID != tc.cmd.ID {
 			t.Fatalf("%s: reply id = %q, want %q", tc.cmd.Cmd, reply.ID, tc.cmd.ID)
 		}
-		if esl.lastCmd != tc.want {
-			t.Errorf("%s: ESL cmd = %q, want %q", tc.cmd.Cmd, esl.lastCmd, tc.want)
+		if got := esl.last(); got != tc.want {
+			t.Errorf("%s: ESL cmd = %q, want %q", tc.cmd.Cmd, got, tc.want)
 		}
 	}
 }
@@ -208,5 +220,101 @@ func TestESLToCallEventMapping(t *testing.T) {
 
 	if eslToCallEvent(ESLEvent{Name: "SOME_OTHER_EVENT"}) != nil {
 		t.Error("unmapped event should return nil")
+	}
+}
+
+func TestBuildOriginateVars(t *testing.T) {
+	got, err := buildOriginateVars("", map[string]string{"name": "Smith, John", "acct": "a,b"}, "{\n \"a\": \"it's }, ok\", \"b\": [1]}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix = `{acct=a\,b,name='Smith\, John',ws_bridge_metadata=`
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("vars = %s, want prefix %s", got, prefix)
+	}
+	enc := strings.TrimSuffix(strings.TrimPrefix(got, prefix), "}")
+	if strings.ContainsAny(enc, " ,={}'\"\\\n") {
+		t.Errorf("encoded metadata has characters FreeSWITCH would split on: %s", enc)
+	}
+	if dec, err := url.PathUnescape(enc); err != nil || dec != `{"a":"it's }, ok","b":[1]}` {
+		t.Errorf("decoded metadata = %q, %v", dec, err)
+	}
+
+	for name, f := range map[string]func() (string, error){
+		"brace in value":   func() (string, error) { return buildOriginateVars("", map[string]string{"a": "x}y"}, "") },
+		"newline in cid":   func() (string, error) { return buildOriginateVars("1\n\napi x", nil, "") },
+		"comma in name":    func() (string, error) { return buildOriginateVars("", map[string]string{"a,b": "x"}, "") },
+		"invalid metadata": func() (string, error) { return buildOriginateVars("", nil, `{"a":`) },
+		"long metadata": func() (string, error) {
+			return buildOriginateVars("", nil, `"`+strings.Repeat("x", maxMetadataLen)+`"`)
+		},
+	} {
+		if got, err := f(); err == nil {
+			t.Errorf("%s: accepted as %s", name, got)
+		}
+	}
+}
+
+// fakeBgESL adds background commands whose results the test controls.
+type fakeBgESL struct {
+	fakeESL
+	results chan BgResult
+}
+
+func (f *fakeBgESL) BgAPI(ctx context.Context, cmd string) (<-chan BgResult, error) {
+	_, _ = f.API(ctx, cmd)
+	return f.results, nil
+}
+
+func TestOriginateRepliesBeforeAnswer(t *testing.T) {
+	esl := &fakeBgESL{results: make(chan BgResult, 1)}
+	bus := NewEventBus()
+	events, unsub := bus.Subscribe(4)
+	defer unsub()
+	conn := dialControl(t, &ControlServer{ESL: esl, Bus: bus})
+
+	// Nothing has answered, yet the reply names the call.
+	reply := sendCommand(t, conn, ControlCommand{ID: "o", Cmd: "originate", Args: json.RawMessage(`{"dest":"sofia/gateway/x/1"}`)})
+	if !reply.OK || reply.UUID == "" {
+		t.Fatalf("reply = %+v", reply)
+	}
+	if want := "originate {origination_uuid=" + reply.UUID + "}sofia/gateway/x/1 9999 XML default"; esl.last() != want {
+		t.Errorf("ESL cmd = %q, want %q", esl.last(), want)
+	}
+
+	esl.results <- BgResult{Err: errors.New("-ERR USER_BUSY")}
+	select {
+	case ev := <-events:
+		if ev.Name != "call.failed" || ev.UUID != reply.UUID || ev.Data["cause"] != "USER_BUSY" {
+			t.Errorf("event = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no call.failed event")
+	}
+}
+
+func TestOriginateMultiLegDoesNotBlockCommands(t *testing.T) {
+	esl := &fakeBgESL{results: make(chan BgResult, 1)}
+	esl.reply = "+OK"
+	conn := dialControl(t, &ControlServer{ESL: esl})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	data, _ := json.Marshal(ControlCommand{ID: "fork", Cmd: "originate", Args: json.RawMessage(`{"dest":"user/1,user/2"}`)})
+	if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
+		t.Fatal(err)
+	}
+	// Still ringing: another command must be answered first.
+	if r := sendCommand(t, conn, ControlCommand{ID: "h", Cmd: "hangup", Args: json.RawMessage(`{"uuid":"abc"}`)}); r.ID != "h" || !r.OK {
+		t.Fatalf("reply while ringing = %+v, want hangup's", r)
+	}
+	esl.results <- BgResult{Reply: "+OK winner"}
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r ControlReply
+	if json.Unmarshal(data, &r) != nil || r.ID != "fork" || r.UUID != "winner" {
+		t.Fatalf("originate reply = %s", data)
 	}
 }

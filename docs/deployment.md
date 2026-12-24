@@ -101,15 +101,17 @@ compose file:
    extensions:
    - `ws_bridge_9999` — inbound calls to **9999**: answers, streams audio to
      the bridge, plays endless silence to keep the write path alive.
-   - `ws_bridge_9999_agent_call` — calls carrying the `ws_bridge_metadata`
-     channel variable (set by `/control` `originate`): forwards that JSON
-     verbatim as stream metadata so the agent app receives its call context.
+   - `ws_bridge_9999_agent_call` — calls to 9999 carrying the
+     `ws_bridge_metadata` channel variable (set by `/control` `originate`):
+     the module sends its JSON as stream metadata so the agent app receives
+     its call context.
 3. **Event socket** — `event_socket.conf.xml` listens on `0.0.0.0:8021`;
    `acl.conf.xml` restricts it to loopback + container/private networks.
    **Tighten this for production** (your fsbridge host's IP only) — ESL is
    full administrative control of the switch.
 
-The dialplan's `endless_playback` of silence is load-bearing: a parked
+The dialplan's endless silence (`playback silence_stream://-1`, which needs
+`mod_tone_stream`) is load-bearing: a parked
 channel produces no outbound media, and the module's downlink injection
 only runs while the write path is active. See
 [README — Notes & caveats](../README.md#notes--caveats).
@@ -125,7 +127,7 @@ only runs while the write path is active. See
 
 `/stream` is intentionally not token-protected by the bridge (the module
 doesn't speak bearer auth). Protect it at the LB — ACL to your FreeSWITCH
-IPs — or pass `STREAM_EXTRA_HEADERS` from the dialplan and enforce at the
+IPs — or pass `STREAM_EXTRA_HEADERS` (a JSON object) from the dialplan and enforce at the
 LB. `examples/lb/nginx.conf` shows both.
 
 ## TLS and load balancing
@@ -144,7 +146,9 @@ TLS, `STREAM_TLS_*` vars) are in [README — TLS & load balancing](../README.md#
   return an error while ESL is down, but `/stream` keeps serving.
 - **Shutdown**: on SIGTERM/SIGINT the server stops accepting new
   connections, drains active sessions (handlers run `OnEnd`, the recorder
-  finalizes bundles), waits ~2s, then closes ESL and the recorder.
+  finalizes bundles) for up to 10s, then closes ESL and the recorder. Give
+  the process at least 20s before a forced kill (Docker's default is 10s).
+  A second signal exits immediately.
 - **Deploys**: point the LB health check at `/healthz`; for a clean drain,
   remove the instance from the pool, poll `/healthz` until `sessions` is 0,
   then stop the process.

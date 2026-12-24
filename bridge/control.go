@@ -1,8 +1,10 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -124,8 +126,12 @@ func (cs *ControlServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cs.writeReply(ctx, conn, ControlReply{OK: false, Error: "bad command JSON: " + err.Error()})
 			continue
 		}
-		reply := cs.execute(ctx, cmd)
-		cs.writeReply(ctx, conn, reply)
+		if cmd.Cmd == "originate" {
+			// May take as long as the phone rings; keep serving commands.
+			go func() { cs.writeReply(ctx, conn, cs.execute(ctx, cmd)) }()
+			continue
+		}
+		cs.writeReply(ctx, conn, cs.execute(ctx, cmd))
 	}
 }
 
@@ -161,15 +167,42 @@ func (cs *ControlServer) execute(ctx context.Context, cmd ControlCommand) Contro
 		if err := json.Unmarshal(cmd.Args, &args); err != nil || args.Dest == "" {
 			return fail(fmt.Errorf("originate requires args.dest"))
 		}
-		vars := buildOriginateVars(args.CID, args.Vars, args.Metadata)
-		if args.App != "" {
-			eslCmd = fmt.Sprintf("originate %s%s &%s", vars, args.Dest, strings.TrimPrefix(args.App, "&"))
-		} else {
+		target := "&" + strings.TrimPrefix(args.App, "&")
+		if args.App == "" {
 			ext := args.Ext
 			if ext == "" {
 				ext = "9999"
 			}
-			eslCmd = fmt.Sprintf("originate %s%s %s XML default", vars, args.Dest, ext)
+			target = ext + " XML default"
+		}
+
+		// Choose the call's UUID up front so the reply need not wait for an
+		// answer. Not possible when dest has several legs ("a,b" or "a|b"):
+		// each needs its own UUID, and only FreeSWITCH knows which one wins.
+		bg, _ := cs.ESL.(ESLBackgroundAPI)
+		uuid := args.Vars["origination_uuid"]
+		if bg != nil && uuid == "" && !strings.ContainsAny(args.Dest, ",|") {
+			uuid = newUUID()
+			withUUID := map[string]string{"origination_uuid": uuid}
+			for k, v := range args.Vars {
+				withUUID[k] = v
+			}
+			args.Vars = withUUID
+		}
+		vars, err := buildOriginateVars(args.CID, args.Vars, args.Metadata)
+		if err != nil {
+			return fail(err)
+		}
+		eslCmd = fmt.Sprintf("originate %s%s %s", vars, args.Dest, target)
+		if bg != nil {
+			result, err := cs.originate(ctx, bg, eslCmd, uuid)
+			if err != nil {
+				return fail(err)
+			}
+			reply.OK = true
+			reply.Result = result
+			reply.UUID = parseOriginateUUID(result)
+			return reply
 		}
 
 	case "hangup":
@@ -248,6 +281,49 @@ func (cs *ControlServer) execute(ctx context.Context, cmd ControlCommand) Contro
 	return reply
 }
 
+// originateTimeout bounds how long an originate's outcome is tracked. It only
+// has to exceed any realistic originate_timeout (FreeSWITCH default 60s).
+const originateTimeout = 10 * time.Minute
+
+// originate starts a call in the background. With a known uuid it returns as
+// soon as FreeSWITCH accepts the command, and a call that never connects is
+// reported as a call.failed event; otherwise it waits for the outcome.
+func (cs *ControlServer) originate(ctx context.Context, bg ESLBackgroundAPI, eslCmd, uuid string) (string, error) {
+	results, err := bg.BgAPI(ctx, eslCmd)
+	if err != nil {
+		return "", err
+	}
+	if uuid == "" {
+		select {
+		case r := <-results:
+			return r.Reply, r.Err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
+	// Not tied to ctx: other clients still want to hear about the failure
+	// if this one disconnects.
+	go func() {
+		timeout := time.NewTimer(originateTimeout)
+		defer timeout.Stop()
+		select {
+		case r := <-results:
+			if r.Err == nil {
+				return
+			}
+			cs.logger().Warn("originate failed", "fs_uuid", uuid, "err", r.Err)
+			if cs.Bus != nil && !errors.Is(r.Err, ErrESLDisconnected) {
+				cs.Bus.Publish(Event{Name: "call.failed", UUID: uuid, Data: map[string]any{
+					"cause": strings.TrimSpace(strings.TrimPrefix(r.Err.Error(), "-ERR")),
+				}})
+			}
+		case <-timeout.C:
+		}
+	}()
+	return "+OK " + uuid, nil
+}
+
 // parseOriginateUUID extracts the call UUID from a successful originate
 // reply ("+OK <uuid>"). Returns "" otherwise.
 func parseOriginateUUID(result string) string {
@@ -258,31 +334,87 @@ func parseOriginateUUID(result string) string {
 	return ""
 }
 
+// maxMetadataLen is the module's metadata limit (MAX_METADATA_LEN, less the
+// terminator); longer JSON would be cut off and unparseable.
+const maxMetadataLen = 8191
+
 // buildOriginateVars renders the originate variable block ("{k=v,...}" or
 // ""). The caller ID comes first, then user vars in sorted key order, then
-// ws_bridge_metadata last so it's easy to spot in logs. Note: values must
-// not contain "," or "}" — FreeSWITCH would split them as variable
-// separators.
-func buildOriginateVars(cid string, vars map[string]string, metadata string) string {
+// ws_bridge_metadata last so it's easy to spot in logs.
+//
+// Metadata is percent-encoded, because FreeSWITCH splits and unquotes the
+// block several times and would mangle JSON; mod_ws_bridge decodes it.
+func buildOriginateVars(cid string, vars map[string]string, metadata string) (string, error) {
 	var parts []string
+	add := func(k, v string) error {
+		q, err := quoteOriginateVar(v)
+		if err != nil {
+			return fmt.Errorf("originate variable %s: %w", k, err)
+		}
+		parts = append(parts, k+"="+q)
+		return nil
+	}
 	if cid != "" {
-		parts = append(parts, "origination_caller_id_number="+cid)
+		if err := add("origination_caller_id_number", cid); err != nil {
+			return "", err
+		}
 	}
 	keys := make([]string, 0, len(vars))
 	for k := range vars {
+		if k == "" || strings.ContainsAny(k, " ,='\\{}[]\r\n") {
+			return "", fmt.Errorf("invalid originate variable name %q", k)
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		parts = append(parts, k+"="+vars[k])
+		if err := add(k, vars[k]); err != nil {
+			return "", err
+		}
 	}
 	if metadata != "" {
-		parts = append(parts, "ws_bridge_metadata="+metadata)
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(metadata)); err != nil {
+			return "", fmt.Errorf("originate metadata is not valid JSON: %w", err)
+		}
+		if compact.Len() > maxMetadataLen {
+			return "", fmt.Errorf("originate metadata is %d bytes, max %d", compact.Len(), maxMetadataLen)
+		}
+		parts = append(parts, "ws_bridge_metadata="+percentEncode(compact.Bytes()))
 	}
 	if len(parts) == 0 {
-		return ""
+		return "", nil
 	}
-	return "{" + strings.Join(parts, ",") + "}"
+	return "{" + strings.Join(parts, ",") + "}", nil
+}
+
+// quoteOriginateVar makes a value safe inside an originate variable block.
+// Quotes, backslashes and braces are refused: FreeSWITCH unescapes the block
+// a varying number of times, so they cannot be passed through reliably.
+func quoteOriginateVar(v string) (string, error) {
+	if strings.ContainsAny(v, "'\"\\{}\r\n") {
+		return "", errors.New("value must not contain quotes, backslashes, braces or line breaks")
+	}
+	quoted := strings.ReplaceAll(v, ",", `\,`)
+	if strings.Contains(v, " ") {
+		quoted = "'" + quoted + "'"
+	}
+	return quoted, nil
+}
+
+// percentEncode escapes everything but RFC 3986 unreserved characters.
+func percentEncode(b []byte) string {
+	var sb strings.Builder
+	for _, c := range b {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == '~':
+			sb.WriteByte(c)
+		default:
+			fmt.Fprintf(&sb, "%%%02X", c)
+		}
+	}
+	return sb.String()
 }
 
 func uuidArg(args json.RawMessage) (string, error) {

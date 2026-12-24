@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,7 +49,7 @@ func NewDeepgramASR(ctx context.Context, cfg DeepgramASRConfig, sampleRate int) 
 		endpointing = 300
 	}
 
-	url := fmt.Sprintf("wss://api.deepgram.com/v1/listen?encoding=linear16&sample_rate=%d&channels=1&model=%s&punctuate=true&vad_events=true&endpointing=%d",
+	url := fmt.Sprintf("wss://api.deepgram.com/v1/listen?encoding=linear16&sample_rate=%d&channels=1&model=%s&punctuate=true&vad_events=true&interim_results=true&utterance_end_ms=1000&endpointing=%d",
 		sampleRate, model, endpointing)
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -71,18 +72,16 @@ func NewDeepgramASR(ctx context.Context, cfg DeepgramASRConfig, sampleRate int) 
 
 // deepgramResult is the subset of Deepgram's message schema we consume.
 type deepgramResult struct {
-	Type    string `json:"type"` // Results | SpeechStarted | UtteranceEnd | Metadata
-	Channel struct {
-		Alternatives []struct {
-			Transcript string `json:"transcript"`
-		} `json:"alternatives"`
-	} `json:"channel"`
-	IsFinal     bool `json:"is_final"`
-	SpeechFinal bool `json:"speech_final"`
+	Type string `json:"type"` // Results | SpeechStarted | UtteranceEnd | Metadata
+	// Channel is an object in Results but an array in other messages.
+	Channel     json.RawMessage `json:"channel"`
+	IsFinal     bool            `json:"is_final"`
+	SpeechFinal bool            `json:"speech_final"`
 }
 
 func (d *DeepgramASR) readLoop() {
 	defer close(d.events)
+	var utt deepgramUtterance
 	for {
 		_, data, err := d.conn.Read(context.Background())
 		if err != nil {
@@ -92,24 +91,53 @@ func (d *DeepgramASR) readLoop() {
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
 		}
-		switch msg.Type {
-		case "SpeechStarted":
-			d.emit(pipeline.ASREvent{Type: pipeline.EventSpeechStarted})
-		case "Results":
-			if len(msg.Channel.Alternatives) == 0 {
-				continue
-			}
-			text := msg.Channel.Alternatives[0].Transcript
-			if text == "" {
-				continue
-			}
-			d.emit(pipeline.ASREvent{
-				Type:  pipeline.EventTranscript,
-				Text:  text,
-				Final: msg.IsFinal || msg.SpeechFinal,
-			})
+		if ev, ok := utt.handle(msg); ok {
+			d.emit(ev)
 		}
 	}
+}
+
+// deepgramUtterance assembles complete utterances. Deepgram finalizes a long
+// utterance in several segments (is_final), and only the one that ends in a
+// pause has speech_final set.
+type deepgramUtterance struct {
+	finalized string
+}
+
+func (u *deepgramUtterance) handle(msg deepgramResult) (pipeline.ASREvent, bool) {
+	switch msg.Type {
+	case "SpeechStarted":
+		return pipeline.ASREvent{Type: pipeline.EventSpeechStarted}, true
+	case "UtteranceEnd":
+		// Fallback for when background noise hides the pause.
+		return u.end()
+	case "Results":
+		var channel struct {
+			Alternatives []struct {
+				Transcript string `json:"transcript"`
+			} `json:"alternatives"`
+		}
+		if json.Unmarshal(msg.Channel, &channel) != nil || len(channel.Alternatives) == 0 {
+			return pipeline.ASREvent{}, false
+		}
+		segment := channel.Alternatives[0].Transcript
+		text := strings.TrimSpace(u.finalized + " " + segment)
+		if msg.IsFinal {
+			u.finalized = text
+		}
+		if msg.SpeechFinal {
+			u.finalized = text
+			return u.end() // the segment itself may be empty
+		}
+		return pipeline.ASREvent{Type: pipeline.EventTranscript, Text: text}, segment != ""
+	}
+	return pipeline.ASREvent{}, false
+}
+
+func (u *deepgramUtterance) end() (pipeline.ASREvent, bool) {
+	text := u.finalized
+	u.finalized = ""
+	return pipeline.ASREvent{Type: pipeline.EventTranscript, Text: text, Final: true}, text != ""
 }
 
 func (d *DeepgramASR) emit(ev pipeline.ASREvent) {

@@ -199,9 +199,20 @@ SWITCH_STANDARD_API(stream_function)
                 int sampling = 8000;
                 switch_media_bug_flag_t flags = SMBF_READ_STREAM;
                 char *metadata = argc > 5 ? argv[5] : NULL;
-                if(metadata && (is_valid_utf8(argv[2]) != SWITCH_STATUS_SUCCESS)) {
+                if (!metadata) {
+                    /* Fall back to the channel variable, so callers can pass
+                     * arbitrary JSON without dialplan quoting problems. */
+                    const char *var = switch_channel_get_variable(switch_core_session_get_channel(lsession), METADATA_VAR);
+                    if (!zstr(var)) metadata = switch_core_session_strdup(lsession, var);
+                }
+                if (metadata && *metadata == '%') {
+                    /* Percent-encoded (JSON never starts with '%'). Decodes in
+                     * place; the return value is not the start of the string. */
+                    switch_url_decode(metadata);
+                }
+                if(metadata && (is_valid_utf8(metadata) != SWITCH_STATUS_SUCCESS)) {
                     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR,
-                                      "%s contains invalid utf8 characters\n", argv[2]);
+                                      "metadata contains invalid utf8 characters\n");
                     switch_core_session_rwunlock(lsession);
                     goto done;
                 }
@@ -269,6 +280,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_ws_bridge_load)
     if (switch_event_reserve_subclass(EVENT_JSON) != SWITCH_STATUS_SUCCESS ||
         switch_event_reserve_subclass(EVENT_CONNECT) != SWITCH_STATUS_SUCCESS ||
         switch_event_reserve_subclass(EVENT_ERROR) != SWITCH_STATUS_SUCCESS ||
+        switch_event_reserve_subclass(EVENT_PLAYBACK) != SWITCH_STATUS_SUCCESS ||
         switch_event_reserve_subclass(EVENT_DISCONNECT) != SWITCH_STATUS_SUCCESS) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Couldn't register an event subclass for mod_ws_bridge API.\n");
         return SWITCH_STATUS_TERM;
@@ -295,6 +307,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_ws_bridge_shutdown)
     switch_event_free_subclass(EVENT_CONNECT);
     switch_event_free_subclass(EVENT_DISCONNECT);
     switch_event_free_subclass(EVENT_ERROR);
+    switch_event_free_subclass(EVENT_PLAYBACK);
 
     return SWITCH_STATUS_SUCCESS;
 }

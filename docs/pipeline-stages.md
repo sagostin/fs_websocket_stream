@@ -65,19 +65,30 @@ caller audio --> ASR --events--> consumeASR()
                                     |
                                     |  final transcript
                                     v
-                                LLM.Respond(ctx, history)
+                                LLM (streamed, if it supports it)
+                                    |
+                                    |  sentence by sentence
+                                    v
+                                TTS.Synthesize(ctx, sentence)
                                     |
                                     v
-                                TTS.Synthesize(ctx, reply)
-                                    |
-                                    v
-                                Session.SendAudio(chunk)
+                                Session.SendAudio(chunk) + Mark
 ```
+
+If the LLM implements `pipeline.StreamingLLM`, the first sentence is spoken
+while the rest is still being generated. A plain `LLM` works too; its reply is
+split into sentences once complete.
 
 Barge-in is the loop's safety valve. On `EventSpeechStarted` the
 cascade cancels the in-flight LLM/TTS context and calls
 `Session.ClearPlayback()` so the module flushes its playback buffer.
 The next TTS chunks will land in a freshly-cleared buffer.
+
+The conversation history keeps only what the caller heard. The cascade marks
+the end of each sentence, and when a reply is interrupted, uses the module's
+playback report to cut it at the last word played (estimated from the
+sentence's length). Unheard sentences are left out, so the LLM never assumes
+the caller knows something they didn't hear.
 
 ```go
 type Cascade struct {
@@ -126,8 +137,10 @@ Streams caller audio to Deepgram's realtime WebSocket API. Config:
 | `Model` | `"nova-2"` | Deepgram model. `nova-2` is the latency/quality sweet spot. |
 | `EndpointingMs` | `300` | ms of silence before Deepgram finalizes an utterance. Lower = faster turns, higher = fewer mid-thought cuts. |
 
-Emits `EventSpeechStarted` on `SpeechStarted`, `EventTranscript` with
-`Final: true` when `is_final` or `speech_final` arrives. Connection
+Emits `EventSpeechStarted` on `SpeechStarted`, and one `EventTranscript` with
+`Final: true` per utterance: `is_final` segments are joined until
+`speech_final` (or `UtteranceEnd`, when noise hides the pause) arrives.
+Interim results are emitted as non-final transcripts. Connection
 lifetime is the call's lifetime — one Deepgram WebSocket per call.
 
 ### OpenAI LLM ([`providers/openai.go`](../providers/openai.go))
@@ -140,10 +153,8 @@ Standard Chat Completions call. Config:
 | `Model` | `"gpt-4o-mini"` | Any Chat Completions model. `gpt-4o-mini` is the latency/cost sweet spot for voice. |
 | `BaseURL` | `https://api.openai.com` | Override for OpenAI-compatible endpoints (Together, Anyscale, vLLM). |
 
-The cascade calls `Respond` synchronously per turn. If you want
-streaming (token-by-token), you'll need to write a custom LLM that
-buffers to text — for TTS the cascade needs the full reply text to
-start synthesis, so partial streaming buys you little.
+Implements `StreamingLLM` (server-sent events), which the cascade uses to
+start speaking after the first sentence. `Respond` returns the whole reply.
 
 ### ElevenLabs TTS ([`providers/elevenlabs.go`](../providers/elevenlabs.go))
 
@@ -387,19 +398,19 @@ ASR if you want barge-in.
 ## Per-call resources
 
 The cascade builds one ASR, runs one LLM call per turn, and builds
-one TTS per reply. All per-call state lives in a `callState` struct on
+one TTS per reply (calling `Synthesize` once per sentence). All per-call state lives in a `callState` struct on
 a `sync.Map` keyed by `*Session`:
 
 ```go
 type callState struct {
-    asr     ASR
-    history []Message
-    logger  *slog.Logger
+    asr    ASR
+    logger *slog.Logger
 
-    mu       sync.Mutex
-    cancel   context.CancelFunc  // cancels in-flight reply
-    speaking bool                // reply playback in progress
-    turn     int                 // increments per reply turn
+    mu      sync.Mutex
+    history []*turn             // replies remember which parts were heard
+    cancel  context.CancelFunc  // cancels the reply being generated
+    playing []*replyPart        // sent, not yet known to be heard
+    // ...
 }
 ```
 

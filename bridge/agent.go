@@ -22,10 +22,13 @@ import (
 //	   "caller":...,"destination":...,"direction":...}  (call context via ESL uuid_dump, when available)
 //	  {"type":"metadata","data":<call metadata JSON>}   (if the module sent any)
 //	  binary frames: uplink L16 PCM from the caller
+//	  {"type":"playback","event":"mark"|"completed"|"cleared","name":...,
+//	   "played_ms":...,"total_played_ms":...}           (what the caller has heard; see PlaybackEvent)
 //	  {"type":"stop"}                                   (call/stream ended)
 //	agent -> fsbridge:
 //	  binary frames: downlink L16 PCM to play to the caller
 //	  {"type":"clear"}                                  (flush caller playback; barge-in)
+//	  {"type":"mark","name":...}                       (report when the caller has heard this far)
 //	  {"type":"hangup"}                                 (end the call; requires ESL)
 //	  {"type":"event","name":...,"data":{...}}          (republished to the event bus)
 const (
@@ -33,6 +36,8 @@ const (
 	AgentMsgMetadata = "metadata"
 	AgentMsgStop     = "stop"
 	AgentMsgClear    = "clear"
+	AgentMsgMark     = "mark"
+	AgentMsgPlayback = "playback"
 	AgentMsgHangup   = "hangup"
 	AgentMsgEvent    = "event"
 )
@@ -51,6 +56,16 @@ type AgentMessage struct {
 	Caller      string `json:"caller,omitempty"`
 	Destination string `json:"destination,omitempty"`
 	Direction   string `json:"direction,omitempty"`
+
+	// Set on "playback" frames, which also use Name for the mark.
+	*AgentPlayback
+}
+
+// AgentPlayback holds the "playback" frame's fields; see PlaybackEvent.
+type AgentPlayback struct {
+	Event         string `json:"event"`
+	PlayedMs      int    `json:"played_ms"`
+	TotalPlayedMs int    `json:"total_played_ms"`
 }
 
 // CallInfo describes the FreeSWITCH side of a call. It is resolved via ESL
@@ -234,6 +249,18 @@ func (a *AgentForwarder) OnText(s *Session, data []byte) {
 	})
 }
 
+// OnPlayback forwards playback progress to the agent.
+func (a *AgentForwarder) OnPlayback(s *Session, ev PlaybackEvent) {
+	v, ok := a.mu.Load(s)
+	if !ok {
+		return
+	}
+	_ = v.(*agentConn).writeJSON(AgentMessage{
+		Type: AgentMsgPlayback, Name: ev.Name,
+		AgentPlayback: &AgentPlayback{Event: ev.Event, PlayedMs: ev.PlayedMs, TotalPlayedMs: ev.TotalPlayedMs},
+	})
+}
+
 // OnEnd notifies the agent and closes its connection.
 func (a *AgentForwarder) OnEnd(s *Session, err error) {
 	v, ok := a.mu.LoadAndDelete(s)
@@ -267,6 +294,8 @@ func (a *AgentForwarder) readFromAgent(s *Session, ac *agentConn) {
 		switch msg.Type {
 		case AgentMsgClear:
 			_ = s.ClearPlayback()
+		case AgentMsgMark:
+			_ = s.Mark(msg.Name)
 		case AgentMsgHangup:
 			if a.ESL == nil || s.FSUUID() == "" {
 				log.Warn("agent hangup ignored (no ESL or unknown call uuid)")

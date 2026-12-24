@@ -80,10 +80,11 @@ Every callback receives a `*bridge.Session`. Useful methods
 | `s.SendAudio(pcm)` | Queue raw L16 PCM for downlink playback. Copies the buffer. Drops oldest under backpressure. |
 | `s.SendControl(msg)` | Queue a JSON control frame (e.g. for surface to FreeSWITCH). |
 | `s.ClearPlayback()` | Send `{"type":"clear"}` to the module — flushes its playback buffer (barge-in). |
+| `s.Mark(name)` | Ask to be told, via `OnPlayback`, when the caller has heard everything sent so far. |
 | `s.Close()` | Terminate the session; the read pump will exit and `OnEnd` will fire. |
 
 `SendAudio` is non-blocking and loss-tolerant: the playback queue is
-bounded (`Options.PlaybackQueueSize`, default 100 ≈ 2 s of 20 ms frames),
+bounded (`Options.PlaybackQueueSize`, default 6000 ≈ 2 min of 20 ms frames),
 and on overflow it drops the oldest queued frame so a stalled consumer
 can't make audio latency grow without bound. See
 [`bridge/session.go:95`](../bridge/session.go:95).
@@ -215,21 +216,50 @@ func (h *myHandler) OnAudio(s *bridge.Session, pcm []byte) {
 }
 ```
 
-The module's playback buffer caps at 10 s with drop-oldest; `ClearPlayback`
-forces an immediate flush so barge-in is heard at the next frame boundary.
+The module buffers up to 2 minutes of audio (`STREAM_PLAYBACK_BUFFER_MS`),
+then drops the oldest; `ClearPlayback` forces an immediate flush so barge-in is heard at the next frame boundary.
 Don't sleep waiting for the flush — the next `SendAudio` from your
 pipeline will land in a freshly-cleared buffer.
 
+## Custom handler: knowing what the caller heard
+
+`SendAudio` returns long before the audio is played. Implement the optional
+`bridge.PlaybackHandler` and place marks to follow actual playback:
+
+```go
+func (h *myHandler) sayGoodbye(s *bridge.Session) {
+    sendAll(s, goodbyePCM)
+    _ = s.Mark("bye")
+}
+
+func (h *myHandler) OnPlayback(s *bridge.Session, ev bridge.PlaybackEvent) {
+    if ev.Event == bridge.PlaybackMark && ev.Name == "bye" {
+        h.hangup(s.FSUUID()) // the caller heard all of it
+    }
+}
+```
+
+| `ev.Event` | Meaning |
+|---|---|
+| `mark` | The caller heard everything sent before `Mark(ev.Name)`. |
+| `completed` | The playback buffer ran empty. Can also happen in the middle of a reply that arrives slowly, so use a mark to detect its end. |
+| `cleared` | A clear took effect. Marks not yet reached are dropped and never reported. |
+
+`ev.PlayedMs` counts audio played since the previous mark or clear, so with a
+mark after each sentence, `cleared` tells you how far into the current one the
+caller interrupted. Reports come from the call's media thread: a channel with
+no outbound media (e.g. parked) sends none.
+
 ## Custom handler: sending control frames
 
-`SendControl` lets you emit any `bridge.ControlMessage`. The module
-treats `{"type":"clear"}` specially (flush). Anything else is surfaced
+`SendControl` lets you emit any `bridge.ControlMessage`. The module handles
+`{"type":"clear"}` and `{"type":"mark"}` itself. Anything else is surfaced
 as a `mod_ws_bridge::json` FreeSWITCH event, so it's useful as a
 two-way signaling channel when you need the dialplan to react:
 
 ```go
 _ = s.SendControl(bridge.ControlMessage{
-    Type:    "mark",
+    Type:    "status",
     Name:    "turn-end",
     Message: "agent finished speaking",
 })
@@ -238,9 +268,9 @@ _ = s.SendControl(bridge.ControlMessage{
 In the dialplan:
 
 ```xml
-<action application="set" data="api_on_answer=..."/>
 <action application="answer"/>
-<action application="endless_playback" data="/tmp/silence.wav"/>
+<action application="set" data="ws_bridge_result=${uuid_ws_bridge(${uuid} start ...)}"/>
+<action application="playback" data="silence_stream://-1"/>
 <!-- handle mod_ws_bridge::json custom events here -->
 ```
 
