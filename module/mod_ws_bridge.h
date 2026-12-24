@@ -29,6 +29,7 @@
 #define EVENT_DISCONNECT        "mod_ws_bridge::disconnect"
 #define EVENT_ERROR             "mod_ws_bridge::error"
 #define EVENT_JSON              "mod_ws_bridge::json"
+#define EVENT_PLAYBACK          "mod_ws_bridge::playback"
 
 typedef void (*responseHandler_t)(switch_core_session_t* session, const char* eventName, const char* json);
 
@@ -55,6 +56,7 @@ struct private_data {
     switch_buffer_t *dl_stash;             /* PCM resampled to channel write rate */
     SpeexResamplerState *dl_resampler;     /* stream rate -> channel write rate */
     int dl_rate;                           /* channel write rate, learned from frames */
+    void *playback;                        /* PlaybackState (marks, progress), guarded by play_mutex */
     uint32_t underruns;
     uint32_t replaced;                     /* frames where playback audio was injected */
 };

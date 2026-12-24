@@ -126,6 +126,8 @@ type call struct {
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	marks  int                      // numbers playback marks
+	heard  map[string]chan struct{} // closed when the caller has heard that mark
 }
 
 func (c *call) writeBinary(pcm []byte) error {
@@ -194,6 +196,15 @@ func (c *call) run(ctx context.Context) {
 		switch msg.Type {
 		case bridge.AgentMsgMetadata:
 			logger.Info("call metadata", "uuid", c.uuid, "data", string(msg.Data))
+		case bridge.AgentMsgPlayback:
+			if msg.AgentPlayback != nil && msg.Event == bridge.PlaybackMark {
+				c.mu.Lock()
+				if ch, ok := c.heard[msg.Name]; ok {
+					close(ch)
+					delete(c.heard, msg.Name)
+				}
+				c.mu.Unlock()
+			}
 		case bridge.AgentMsgStop:
 			return
 		}
@@ -257,7 +268,6 @@ func (c *call) speak(ctx context.Context, text string) bool {
 		logger.Error("tts failed", "err", err)
 		return true
 	}
-	start := time.Now()
 	var written int
 	for chunk := range chunks {
 		if ctx.Err() != nil {
@@ -268,16 +278,33 @@ func (c *call) speak(ctx context.Context, text string) bool {
 		}
 		written += len(chunk)
 	}
-	// TTS streams faster than realtime; give the caller time to hear the
+
+	// TTS streams faster than realtime; wait until the caller has heard the
 	// reply before any follow-up action (e.g. transfer) moves the call.
-	played := time.Since(start)
-	total := time.Duration(written/2) * time.Second / time.Duration(c.rate)
-	if rem := total - played; rem > 0 {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(rem):
-		}
+	heard := make(chan struct{})
+	c.mu.Lock()
+	c.marks++
+	mark := fmt.Sprint(c.marks)
+	if c.heard == nil {
+		c.heard = make(map[string]chan struct{})
+	}
+	c.heard[mark] = heard
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.heard, mark)
+		c.mu.Unlock()
+	}()
+	if err := c.writeJSON(bridge.AgentMessage{Type: bridge.AgentMsgMark, Name: mark}); err != nil {
+		return false
+	}
+	length := time.Duration(written/2) * time.Second / time.Duration(c.rate)
+	select {
+	case <-heard:
+	case <-ctx.Done():
+		return false
+	case <-time.After(length + 2*time.Second):
+		logger.Warn("no playback report, continuing", "uuid", c.uuid)
 	}
 	return true
 }

@@ -52,6 +52,7 @@ The protocol is symmetrical JSON text frames plus binary PCM.
  "caller":"+15551234567","destination":"9999","direction":"inbound"}
 {"type":"metadata","data":{...}}            // dialplan metadata (may be absent)
 <binary frames: caller audio, L16 PCM>
+{"type":"playback","event":"mark","name":"bye","played_ms":1840,"total_played_ms":9200}
 {"type":"stop"}                             // call/stream ended
 ```
 
@@ -66,6 +67,7 @@ and to greet the right person — no dialplan changes needed.
 ```jsonc
 <binary frames: AI audio, L16 PCM, to play to the caller>
 {"type":"clear"}                            // flush caller playback (barge-in)
+{"type":"mark","name":"bye"}                // report when the caller has heard this far
 {"type":"hangup"}                           // end the call (needs -esl-addr on the bridge)
 {"type":"event","name":"transcript","data":{...}}   // republished to /control subscribers
 ```
@@ -74,6 +76,23 @@ Constants live in [`bridge/agent.go:32`](../bridge/agent.go:32). The
 `AgentForwarder` ([`bridge/agent.go:69`](../bridge/agent.go:69)) is the
 bridge-side implementation — read it to understand edge cases
 (reconnect, dial-timeout, agent-side `hangup` mapping to ESL).
+
+### Knowing what the caller heard
+
+Audio is played long after you send it. To act when a reply has really been
+heard, such as hanging up after a goodbye, send a `mark` after its audio and
+wait for the matching `playback` frame:
+
+- `mark`: the caller heard everything sent before the mark.
+- `completed`: the playback buffer ran empty. This can also happen in the
+  middle of a reply you send slowly, so prefer a mark.
+- `cleared`: a `clear` took effect. Marks not yet reached are dropped and
+  never reported, so also stop waiting when you send `clear`.
+
+`played_ms` counts audio played since the previous mark or clear. Send a mark
+after each sentence, and `cleared` tells you how far into the current one the
+caller interrupted, so you can trim the conversation history to match.
+`examples/openaibot` waits for a mark before transferring a call.
 
 ### `event` republishing
 

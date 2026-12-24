@@ -25,9 +25,11 @@ const (
 
 // ASREvent is emitted by a streaming ASR.
 type ASREvent struct {
-	Type  EventType
-	Text  string // transcript text for EventTranscript
-	Final bool   // true for final transcripts
+	Type EventType
+	Text string // transcript text for EventTranscript
+	// Final marks a complete utterance, i.e. the caller has finished their
+	// turn. Text then holds all of it, not just the last segment.
+	Final bool
 }
 
 // ASR consumes caller audio (L16 PCM at the session's sample rate) and
@@ -51,6 +53,15 @@ type Message struct {
 type LLM interface {
 	// Respond returns the assistant's reply text for the given history.
 	Respond(ctx context.Context, history []Message) (string, error)
+}
+
+// StreamingLLM is optionally implemented by an LLM that can deliver its reply
+// as it is generated. The Cascade then starts speaking after the first
+// sentence instead of waiting for the whole reply.
+type StreamingLLM interface {
+	// RespondStream calls onText with successive pieces of the reply. It
+	// stops and returns the error if onText returns one.
+	RespondStream(ctx context.Context, history []Message, onText func(string) error) error
 }
 
 // TTS synthesizes text into L16 PCM chunks at the given sample rate.

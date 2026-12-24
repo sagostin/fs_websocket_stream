@@ -23,8 +23,13 @@ uuid_ws_bridge <uuid> send_text <text>
   `?rate=<hz>&mix=<mono|mixed|stereo>&uuid=<call-uuid>` query params to the
   URL automatically, so the bridge knows the audio format and can correlate
   the audio session with the FreeSWITCH call (call control / ESL events).
+  Playback progress is reported as text frames:
+  `{"type":"ws_bridge.playback","event":"mark"|"completed"|"cleared",
+  "name":...,"played_ms":...,"total_played_ms":...}`.
 - **Bridge -> module**: binary L16 PCM frames are played to the caller;
-  text frame `{"type":"clear"}` flushes the playback buffer (barge-in).
+  text frame `{"type":"clear"}` flushes the playback buffer (barge-in);
+  `{"type":"mark","name":"x"}` is reported back once the caller has heard
+  everything sent before it.
 
 ## Build
 
@@ -48,4 +53,5 @@ will instead terminate TLS at a load balancer in front of the bridge (see
 ## Events
 
 `mod_ws_bridge::connect`, `mod_ws_bridge::disconnect`,
-`mod_ws_bridge::error`, `mod_ws_bridge::json` (non-control text frames).
+`mod_ws_bridge::error`, `mod_ws_bridge::json` (non-control text frames),
+`mod_ws_bridge::playback` (playback progress; body as in the wire protocol).

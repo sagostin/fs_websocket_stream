@@ -277,7 +277,8 @@ func TestLongReplyBurstIsNotDropped(t *testing.T) {
 func TestClearPlaybackDiscardsQueuedAudio(t *testing.T) {
 	s := &Session{writeQueue: make(chan writeRequest, 8), done: make(chan struct{})}
 	_ = s.SendAudio([]byte{1, 2})
-	_ = s.SendControl(ControlMessage{Type: ControlMark, Name: "m"})
+	_ = s.SendControl(ControlMessage{Type: ControlError, Message: "kept"})
+	_ = s.Mark("unheard")
 	_ = s.SendAudio([]byte{3, 4})
 	if err := s.ClearPlayback(); err != nil {
 		t.Fatal(err)
@@ -287,8 +288,42 @@ func TestClearPlaybackDiscardsQueuedAudio(t *testing.T) {
 		req := <-s.writeQueue
 		got = append(got, string(req.data))
 	}
-	want := []string{`{"type":"mark","name":"m"}`, `{"type":"clear"}`}
+	want := []string{`{"type":"error","message":"kept"}`, `{"type":"clear"}`}
 	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("queue after clear = %q, want %q", got, want)
+	}
+}
+
+type playbackRecorder struct {
+	*recordingHandler
+	events chan PlaybackEvent
+}
+
+func (h *playbackRecorder) OnPlayback(s *Session, ev PlaybackEvent) { h.events <- ev }
+
+func TestPlaybackEventsAreNotMetadata(t *testing.T) {
+	h := &playbackRecorder{newRecordingHandler(), make(chan PlaybackEvent, 1)}
+	conn := dial(t, NewServer(h, nil), "/stream")
+	s := <-h.onStart
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, frame := range []string{
+		`{"type":"playback","mine":1}`, // the caller's own metadata
+		`{"type":"ws_bridge.playback","event":"mark","name":"m1","played_ms":40,"total_played_ms":90}`,
+	} {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case ev := <-h.events:
+		if ev != (PlaybackEvent{Event: PlaybackMark, Name: "m1", PlayedMs: 40, TotalPlayedMs: 90}) {
+			t.Errorf("event = %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal("no playback event")
+	}
+	if got := string(s.Metadata()); got != `{"type":"playback","mine":1}` {
+		t.Errorf("metadata = %s", got)
 	}
 }

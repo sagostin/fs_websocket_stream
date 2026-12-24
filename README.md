@@ -12,9 +12,9 @@ Two components:
 
 The module is derived from the MIT-licensed community edition of
 [mod_audio_stream](https://github.com/amigniter/mod_audio_stream), extended
-with the downlink playback half (a feature that upstream only ships in its
-closed-source commercial edition, capped at 10 concurrent channels). No such
-limits here.
+with the downlink playback half. Upstream's own bidirectional builds are free
+up to 10 concurrent channels and need a commercial license beyond that. No
+such limits here.
 
 ## Documentation
 
@@ -72,12 +72,18 @@ One WebSocket connection per call.
   `?rate=<hz>&mix=<mono|mixed|stereo>&uuid=<call-uuid>` to the URL query so
   the server knows the format and the call correlation ID.
 
+- Text frames `{"type":"ws_bridge.playback",...}`: what the caller has
+  actually heard, as `event` `mark`, `completed` or `cleared` with
+  `played_ms` (since the previous mark or clear) and `total_played_ms`. The
+  same JSON is the body of the `mod_ws_bridge::playback` FreeSWITCH event.
+
 **Bridge → module**
 
 - Binary frames: raw L16 PCM at the same rate — played to the caller. The
   module buffers (2 min cap by default, drop-oldest) and resamples to the channel rate.
 - Text frames: JSON control. `{"type":"clear"}` flushes the playback buffer
-  immediately (barge-in). Any other JSON is surfaced as a
+  immediately (barge-in); `{"type":"mark","name":"x"}` is reported back once
+  everything sent before it has been played. Any other JSON is surfaced as a
   `mod_ws_bridge::json` FreeSWITCH event.
 
 ## Quickstart
@@ -156,6 +162,7 @@ fsbridge connects to `-agent-url` with `?uuid=<fs-call-uuid>&session=<id>&rate=1
  "caller":"+15551234567","destination":"9999","direction":"inbound"}  // context via ESL uuid_dump, when -esl-addr is set
 {"type":"metadata","data":{...}}   // call metadata from the dialplan, if any
 // binary frames: caller audio, L16 PCM
+{"type":"playback","event":"mark","name":"bye","played_ms":1840,"total_played_ms":9200}  // caller heard up to the mark
 {"type":"stop"}                    // call/stream ended
 ```
 
@@ -164,6 +171,7 @@ fsbridge connects to `-agent-url` with `?uuid=<fs-call-uuid>&session=<id>&rate=1
 ```jsonc
 // binary frames: AI audio (L16 PCM) to play to the caller
 {"type":"clear"}                                // flush caller playback (barge-in)
+{"type":"mark","name":"bye"}                    // tell me when the caller has heard this far
 {"type":"hangup"}                               // end the call (needs -esl-addr)
 {"type":"event","name":"transcript","data":{...}} // republished to /control subscribers
 ```
@@ -294,7 +302,8 @@ Added by this module: `STREAM_PLAYBACK_BUFFER_MS` — cap on buffered downlink
 audio, 1000–600000, default 120000. Set it above your longest single reply;
 past the cap the oldest audio is dropped and a warning is logged.
 
-Events: `mod_ws_bridge::connect` / `::disconnect` / `::error` / `::json`.
+Events: `mod_ws_bridge::connect` / `::disconnect` / `::error` / `::json` /
+`::playback`.
 
 ## Recording
 

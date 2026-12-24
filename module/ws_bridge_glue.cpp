@@ -18,11 +18,58 @@
 #include <switch_json.h>
 #include <switch_buffer.h>
 #include <atomic>
+#include <deque>
 #include <vector>
 #include <memory>
 #include <mutex>
 
 #define FRAME_SIZE_8000  320 /* 1000x0.02 (20ms)= 160 x(16bit= 2 bytes) 320 frame size*/
+
+/* Write ticks (20ms each) without new audio before playback counts as drained.
+ * Absorbs jitter from senders that pace their audio in real time. */
+#define PLAYBACK_DRAIN_TICKS 3
+
+/* Tracks what the caller has actually heard. Guarded by play_mutex.
+ *
+ * Events are only queued here; the media thread sends them. The websocket
+ * library sends directly from its own thread but queues sends from others, so
+ * sending from both would let events overtake each other. */
+struct PlaybackState {
+    struct Mark { std::string name; uint64_t pos; };
+    struct Event { const char *event; std::string name; uint64_t played_ms; uint64_t total_ms; };
+
+    std::deque<Mark> marks;
+    std::vector<Event> outbox;
+    uint64_t received = 0;   /* stream bytes accepted into play_buffer; marks are positions in this */
+    uint64_t played_us = 0;  /* played since the last mark or clear */
+    uint64_t total_us = 0;   /* played since the stream started */
+    int idle_ticks = 0;
+    bool active = false;     /* played something since the last "completed" or "cleared" */
+
+    void push(const char *event, const std::string &name = "", uint64_t overshoot_us = 0) {
+        outbox.push_back({event, name, (played_us - overshoot_us) / 1000, (total_us - overshoot_us) / 1000});
+    }
+
+    void played(uint64_t us) {
+        played_us += us;
+        total_us += us;
+        active = true;
+    }
+
+    /* Report marks at or before stream position pos. */
+    void reach(uint64_t pos, uint64_t bytes_per_sec) {
+        while (!marks.empty() && marks.front().pos <= pos) {
+            const uint64_t over = std::min(played_us, (pos - marks.front().pos) * 1000000 / bytes_per_sec);
+            push("mark", marks.front().name, over);
+            played_us = over;
+            marks.pop_front();
+        }
+    }
+};
+
+static inline PlaybackState *playback_state(private_t *tp) {
+    return static_cast<PlaybackState *>(tp->playback);
+}
 
 class AudioStreamer {
 public:
@@ -173,6 +220,8 @@ private:
         }
         if (switch_buffer_freespace(tp->play_buffer) >= len) {
             switch_buffer_write(tp->play_buffer, data, len);
+            playback_state(tp)->received += len;
+            playback_state(tp)->idle_ticks = 0;
         }
 
         switch_mutex_unlock(tp->play_mutex);
@@ -187,10 +236,26 @@ private:
         if (tp->play_buffer) switch_buffer_zero(tp->play_buffer);
         if (tp->dl_stash) switch_buffer_zero(tp->dl_stash);
         if (tp->dl_resampler) speex_resampler_reset_mem(tp->dl_resampler);
+        PlaybackState *ps = playback_state(tp);
+        ps->push("cleared");
+        ps->marks.clear();
+        ps->played_us = 0;
+        ps->active = false;
         switch_mutex_unlock(tp->play_mutex);
 
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
                           "(%s) playback buffer cleared\n", m_sessionId.c_str());
+    }
+
+    /* Remember a position in the playback audio; reported once the caller has
+     * heard everything received before it. */
+    void addMark(const char *name) {
+        private_t *tp = m_tech_pvt;
+        if (!tp) return;
+        switch_mutex_lock(tp->play_mutex);
+        PlaybackState *ps = playback_state(tp);
+        ps->marks.push_back({name, ps->received});
+        switch_mutex_unlock(tp->play_mutex);
     }
 
     void bindCallbacks(std::weak_ptr<AudioStreamer> wp) {
@@ -199,12 +264,19 @@ private:
             if (!self) return;
             if (self->isCleanedUp()) return;
 
-            // Control frames: {"type":"clear"} flushes the playback buffer.
+            // Control frames: {"type":"clear"} flushes the playback buffer,
+            // {"type":"mark","name":...} asks to be told when it is reached.
             cJSON *root = cJSON_Parse(message.c_str());
             if (root) {
                 const char *type = cJSON_GetObjectCstr(root, "type");
                 if (type && std::strcmp(type, "clear") == 0) {
                     self->clearPlayback();
+                    cJSON_Delete(root);
+                    return;
+                }
+                if (type && std::strcmp(type, "mark") == 0) {
+                    const char *name = cJSON_GetObjectCstr(root, "name");
+                    self->addMark(name ? name : "");
                     cJSON_Delete(root);
                     return;
                 }
@@ -426,6 +498,8 @@ namespace {
             strncpy(tech_pvt->initialMetadata, metadata, MAX_METADATA_LEN - 1);
         }
 
+        tech_pvt->playback = new PlaybackState();
+
         const size_t buflen = (FRAME_SIZE_8000 * desiredSampling / 8000 * channels * rtp_packets);
 
         switch_mutex_init(&tech_pvt->mutex, SWITCH_MUTEX_NESTED, pool);
@@ -490,6 +564,8 @@ namespace {
         if (tech_pvt->play_buffer) {
             switch_buffer_destroy(&tech_pvt->play_buffer);
         }
+        delete playback_state(tech_pvt);
+        tech_pvt->playback = nullptr;
         if (tech_pvt->mutex) {
             switch_mutex_destroy(tech_pvt->mutex);
             tech_pvt->mutex = nullptr;
@@ -497,6 +573,33 @@ namespace {
         if (tech_pvt->play_mutex) {
             switch_mutex_destroy(tech_pvt->play_mutex);
             tech_pvt->play_mutex = nullptr;
+        }
+    }
+
+    /* Report playback progress to the WebSocket and as FreeSWITCH events.
+     * Media thread only, without play_mutex held. */
+    void send_playback_events(switch_core_session_t *session, private_t *tech_pvt,
+                              const std::vector<PlaybackState::Event> &events) {
+        std::shared_ptr<AudioStreamer> streamer;
+        switch_mutex_lock(tech_pvt->mutex);
+        if (tech_pvt->pAudioStreamer) {
+            streamer = *static_cast<std::shared_ptr<AudioStreamer>*>(tech_pvt->pAudioStreamer);
+        }
+        switch_mutex_unlock(tech_pvt->mutex);
+
+        for (const auto &ev : events) {
+            cJSON *root = cJSON_CreateObject();
+            cJSON_AddStringToObject(root, "type", "ws_bridge.playback");
+            cJSON_AddStringToObject(root, "event", ev.event);
+            if (!ev.name.empty()) cJSON_AddStringToObject(root, "name", ev.name.c_str());
+            cJSON_AddNumberToObject(root, "played_ms", (double)ev.played_ms);
+            cJSON_AddNumberToObject(root, "total_played_ms", (double)ev.total_ms);
+            char *json = cJSON_PrintUnformatted(root);
+            cJSON_Delete(root);
+            if (!json) continue;
+            if (streamer) streamer->writeText(json);
+            tech_pvt->responseHandler(session, EVENT_PLAYBACK, json);
+            switch_safe_free(json);
         }
     }
 
@@ -888,8 +991,11 @@ extern "C" {
 
         const size_t need = frame->datalen;
         const int channels = frame->channels > 0 ? frame->channels : 1;
+        const uint64_t frame_bytes_per_sec = (uint64_t)frame->rate * channels * sizeof(spx_int16_t);
+        bool drained = false;
 
         switch_mutex_lock(tech_pvt->play_mutex);
+        PlaybackState *ps = playback_state(tech_pvt);
 
         /* (Re)initialize the downlink resampler when the channel write rate
          * is learned or changes. */
@@ -963,14 +1069,46 @@ extern "C" {
         if (switch_buffer_inuse(tech_pvt->dl_stash) >= need) {
             switch_buffer_read(tech_pvt->dl_stash, frame->data, need);
             tech_pvt->replaced++;
+            ps->idle_ticks = 0;
+            ps->played(need * 1000000 / frame_bytes_per_sec);
         } else {
             /* Underrun: pass the original frame through (silence/MOH). */
             tech_pvt->underruns++;
+            if (++ps->idle_ticks == PLAYBACK_DRAIN_TICKS) {
+                /* No more audio is coming: play the last partial frame, which
+                 * would otherwise be held back until the next reply. */
+                const switch_size_t tail = switch_buffer_inuse(tech_pvt->dl_stash);
+                if (tail > 0) {
+                    memset(frame->data, 0, need);
+                    switch_buffer_read(tech_pvt->dl_stash, frame->data, tail);
+                    tech_pvt->replaced++;
+                    ps->played(tail * 1000000 / frame_bytes_per_sec);
+                }
+                drained = true;
+            }
         }
+
+        /* Stream position heard so far: everything received, less what is
+         * still buffered on either side of the resampler. */
+        const uint64_t buffered = switch_buffer_inuse(tech_pvt->play_buffer) +
+            (uint64_t)switch_buffer_inuse(tech_pvt->dl_stash) * tech_pvt->sampling / frame->rate;
+        ps->reach(ps->received > buffered ? ps->received - buffered : 0,
+                  (uint64_t)tech_pvt->sampling * channels * sizeof(spx_int16_t));
+        if (drained && ps->active) {
+            ps->push("completed");
+            ps->active = false;
+        }
+
+        std::vector<PlaybackState::Event> events;
+        events.swap(ps->outbox);
 
         switch_mutex_unlock(tech_pvt->play_mutex);
 
         switch_core_media_bug_set_write_replace_frame(bug, frame);
+
+        if (!events.empty()) {
+            send_playback_events(switch_core_media_bug_get_session(bug), tech_pvt, events);
+        }
         return SWITCH_TRUE;
     }
 

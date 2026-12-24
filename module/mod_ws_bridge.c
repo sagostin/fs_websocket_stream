@@ -280,6 +280,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_ws_bridge_load)
     if (switch_event_reserve_subclass(EVENT_JSON) != SWITCH_STATUS_SUCCESS ||
         switch_event_reserve_subclass(EVENT_CONNECT) != SWITCH_STATUS_SUCCESS ||
         switch_event_reserve_subclass(EVENT_ERROR) != SWITCH_STATUS_SUCCESS ||
+        switch_event_reserve_subclass(EVENT_PLAYBACK) != SWITCH_STATUS_SUCCESS ||
         switch_event_reserve_subclass(EVENT_DISCONNECT) != SWITCH_STATUS_SUCCESS) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Couldn't register an event subclass for mod_ws_bridge API.\n");
         return SWITCH_STATUS_TERM;
@@ -306,6 +307,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_ws_bridge_shutdown)
     switch_event_free_subclass(EVENT_CONNECT);
     switch_event_free_subclass(EVENT_DISCONNECT);
     switch_event_free_subclass(EVENT_ERROR);
+    switch_event_free_subclass(EVENT_PLAYBACK);
 
     return SWITCH_STATUS_SUCCESS;
 }

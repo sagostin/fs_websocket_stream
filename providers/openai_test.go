@@ -162,3 +162,38 @@ func TestOpenAIASR(t *testing.T) {
 		t.Fatal("timed out waiting for append")
 	}
 }
+
+func TestOpenAILLMStream(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status  int
+		body    string
+		want    string
+		wantErr string
+	}{
+		"reply":     {200, ": ping\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: {\"choices\":[]}\n\ndata: [DONE]\n\n", "Hello", ""},
+		"no DONE":   {200, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}", "Hi", ""},
+		"empty":     {200, "data: [DONE]\n\n", "", pipeline.ErrNoReply.Error()},
+		"api error": {401, `{"error":{"message":"bad key"}}`, "", "bad key"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req chatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Stream {
+				t.Errorf("%s: request = %+v, %v", name, req, err)
+			}
+			w.WriteHeader(tc.status)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		var got strings.Builder
+		err := OpenAILLM{APIKey: "k", BaseURL: srv.URL}.RespondStream(context.Background(), nil, func(s string) error {
+			got.WriteString(s)
+			return nil
+		})
+		srv.Close()
+		if got.String() != tc.want {
+			t.Errorf("%s: text = %q, want %q", name, got.String(), tc.want)
+		}
+		if (err == nil) != (tc.wantErr == "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.wantErr)
+		}
+	}
+}

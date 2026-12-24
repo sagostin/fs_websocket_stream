@@ -30,6 +30,13 @@ type Handler interface {
 	OnEnd(s *Session, err error)
 }
 
+// PlaybackHandler is optionally implemented by a Handler that wants to know
+// what the caller has actually heard. OnPlayback is called from the session's
+// read pump, like the Handler callbacks.
+type PlaybackHandler interface {
+	OnPlayback(s *Session, ev PlaybackEvent)
+}
+
 // BaseHandler provides no-op implementations for embedding in handlers that
 // only need a subset of the callbacks.
 type BaseHandler struct{}
@@ -275,6 +282,12 @@ func (srv *Server) readPump(ctx context.Context, s *Session) error {
 			}
 			srv.handler.OnAudio(s, data)
 		case websocket.MessageText:
+			if ev, ok := parsePlaybackEvent(data); ok {
+				if ph, ok := srv.handler.(PlaybackHandler); ok {
+					ph.OnPlayback(s, ev)
+				}
+				continue
+			}
 			s.setMetadata(data)
 			srv.handler.OnText(s, data)
 		}
