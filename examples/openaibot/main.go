@@ -362,9 +362,12 @@ func (c *call) transfer(dest string) {
 			"destination": dest, "extension": ext, "ok": okTransfer,
 		})),
 	})
-	// On success FreeSWITCH moves the leg out of the streaming extension;
-	// the module ends the stream and the bridge's stop frame closes this
-	// session naturally.
+	if okTransfer {
+		// The stream follows the call to its new extension. Closing this
+		// connection ends it, so the agent doesn't keep listening and
+		// talking over whoever picks up.
+		_ = c.conn.Close(websocket.StatusNormalClosure, "transferred")
+	}
 }
 
 func mustJSON(v any) string {
@@ -399,7 +402,7 @@ func main() {
 	path := flag.String("path", "/call", "websocket endpoint path")
 	mode := flag.String("mode", "mock", "mock | ai")
 	controlURL := flag.String("control-url", "ws://localhost:8090/control", "bridge /control endpoint for transfers")
-	routesFlag := flag.String("routes", `{"support":"1002","billing":"1003"}`, "JSON map of department name -> dialplan extension")
+	routesFlag := flag.String("routes", `{"support":"7102","billing":"7103"}`, "JSON map of department name -> dialplan extension")
 	flag.Parse()
 
 	routes := map[string]string{}
@@ -457,7 +460,14 @@ func main() {
 			c.newTTS = providers.OpenAITTSFactory(apiKey, os.Getenv("OPENAI_TTS_VOICE"), baseURL)
 			c.history = append(c.history, pipeline.Message{Role: "system", Content: systemPrompt(routes)})
 		default: // mock
-			m := &pipeline.MockASR{Transcript: "my phone is broken, can you transfer me to support"}
+			// The scripted caller stays quiet for longer than the 2 s reply;
+			// speaking over it would cancel the transfer that follows.
+			second := c.rate * 2 // bytes of 16-bit mono
+			m := &pipeline.MockASR{
+				Transcript:  "my phone is broken, can you transfer me to support",
+				SpeechAfter: 3 * second,
+				FinalAfter:  4 * second,
+			}
 			m.Events()
 			c.asr = m
 			c.llm = mockActionLLM{routes: routes}
